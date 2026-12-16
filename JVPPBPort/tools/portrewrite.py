@@ -26,6 +26,7 @@
 #       hudSpriteBaseY > 83  ->  (PortTableView() || hudSpriteBaseY > 83)
 #
 # Usage: portrewrite.py SOURCE_NAME IN.c OUT.c
+import os
 import re
 import sys
 
@@ -123,6 +124,7 @@ def rewrite_light_checks(text):
 
 def main():
     name, src, dst = sys.argv[1:4]
+    name = os.path.basename(name)  # callers pass `foo.c` or `src/foo.c`
     text = open(src).read()
     pointer_names = sorted(set(re.findall(r'struct\s+(?:__attribute__\s*\(\(\w+\(\d+\)\)\)\s*)?OamData\s*\*\s*(\w+)', text)))
     text, n_oam = rewrite_oam(text, pointer_names)
