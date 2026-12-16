@@ -103,7 +103,7 @@ for arch in $IOS_ARCHS; do
         "$CLANG" -E -target "$TARGET" -isysroot "$SDK_PATH" $CPPFLAGS_PORT -include jvppbport_layout.h \
             "$src" -o "$OBJ/game/$base.i"
         ./tools/preproc/preproc "$OBJ/game/$base.i" charmap.txt > "$OBJ/game/$base.pp0.c"
-        "$PYTHON" "$TOOLS/portrewrite.py" "$src" "$OBJ/game/$base.pp0.c" "$OBJ/game/$base.pp.c"
+        "$PYTHON" "$TOOLS/portrewrite.py" "$base.c" "$OBJ/game/$base.pp0.c" "$OBJ/game/$base.pp.c"
         "$CLANG" $CFLAGS -target "$TARGET" -isysroot "$SDK_PATH" $CPPFLAGS_PORT \
             -c -x c "$OBJ/game/$base.pp.c" -o "$OBJ/game/$base.o"
     done
