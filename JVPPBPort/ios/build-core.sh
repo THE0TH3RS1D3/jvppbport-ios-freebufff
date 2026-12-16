@@ -43,7 +43,16 @@ if [ ! -f "$SDL_INC/SDL3/SDL.h" ]; then
 fi
 
 # pret's preproc turns the game's text strings into the port's own encoding.
-make -s -C tools/preproc
+# Build it as a native Mac tool, not as an iOS program: this Xcode script phase
+# exports iOS build settings (SDKROOT, ARCHS, ...) that must not reach the
+# host compiler. Sign it ad hoc so it also runs on Apple Silicon.
+if [ "$(uname -s)" = "Darwin" ]; then
+    env -u SDKROOT -u ARCHS -u IPHONEOS_DEPLOYMENT_TARGET \
+        make -s -C tools/preproc CXX="xcrun --sdk macosx clang++" LDFLAGS=
+    codesign --force --sign - tools/preproc/preproc
+else
+    make -s -C tools/preproc
+fi
 
 # Cache key: everything that goes into the library, the settings, this script.
 SRC_HASH=$(
