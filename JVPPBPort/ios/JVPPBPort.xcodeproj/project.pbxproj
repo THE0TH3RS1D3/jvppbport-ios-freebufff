@@ -144,7 +144,7 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
-			shellScript = "\"$SRCROOT/build-sdl.sh\" \"$PLATFORM_NAME\"\n";
+			shellScript = "/bin/bash \"$SRCROOT/build-sdl.sh\" \"$PLATFORM_NAME\"\n";
 		};
 		A10000000000000000000035 /* Build JVPPBPort core */ = {
 			isa = PBXShellScriptBuildPhase;
@@ -163,7 +163,7 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
-			shellScript = "IOS_SDK=\"$PLATFORM_NAME\" IOS_ARCHS=\"$ARCHS\" IOS_MIN=\"$IPHONEOS_DEPLOYMENT_TARGET\" IOS_BUILD=\"$SRCROOT/../../build-JVPPBPort-ios\" IOS_OBJ=\"$OBJROOT/JVPPBPortCore\" IOS_OUT=\"$BUILT_PRODUCTS_DIR/libJVPPBPortCore.a\" \"$SRCROOT/build-core.sh\"\n";
+			shellScript = "IOS_SDK=\"$PLATFORM_NAME\" IOS_ARCHS=\"$ARCHS\" IOS_MIN=\"$IPHONEOS_DEPLOYMENT_TARGET\" IOS_BUILD=\"$SRCROOT/../../build-JVPPBPort-ios\" IOS_OBJ=\"$OBJROOT/JVPPBPortCore\" IOS_OUT=\"$BUILT_PRODUCTS_DIR/libJVPPBPortCore.a\" /bin/bash \"$SRCROOT/build-core.sh\"\n";
 		};
 		A10000000000000000000036 /* Embed SDL3 */ = {
 			isa = PBXShellScriptBuildPhase;
