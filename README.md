@@ -1,4 +1,6 @@
-# JVPPBPort (Jonnisvibes PPB Port)
+# JVPPBPort IOS (Jonnisvibes PPB Port ported to IOS using ai)
+
+## Original Port for Windows and Android: https://github.com/jonnisvibes/jvppbport
 
 A full-table static view port of *Pokémon Pinball: Ruby & Sapphire* (Game Boy
 Advance) for **Windows**, **Android** and **iOS** (iPhone and iPad), built on the
