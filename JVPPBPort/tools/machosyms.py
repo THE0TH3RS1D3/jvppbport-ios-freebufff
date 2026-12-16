@@ -39,48 +39,49 @@ def align_to_p2align(match):
     return match.group(0)
 
 
+def translate_line(line):
+    stripped = line.strip()
+    if 'note.GNU-stack' in line:
+        return []
+    if stripped.startswith('#'):
+        return ['//' + line.lstrip()[1:]]
+    if stripped in ('.data', '.section .data', '.section .data.rel.ro'):
+        return ['\t.section __DATA,__data']
+    if stripped in ('.bss', '.section .bss'):
+        return ['\t.section __DATA,__bss']
+    m = re.match(r'^(\s*)\.weak\s+(\w+)\s*$', line)
+    if m:
+        return [f'{m.group(1)}.weak_definition {symbol(m.group(2))}']
+    m = re.match(r'^(\s*)\.globl\s+(\w+)\s*$', line)
+    if m:
+        return [f'{m.group(1)}.globl {symbol(m.group(2))}']
+    m = re.match(r'^(\s*)\.set\s+(\w+)\s*,\s*(.*)$', line)
+    if m:
+        return [f'{m.group(1)}.set {symbol(m.group(2))}, {expr_symbols(m.group(3))}']
+    m = re.match(r'^(\s*)\.(quad|long|short|word|byte)\s+(.*)$', line)
+    if m:
+        # Lists like ".long 0x52d918, 0x10" and symbol expressions both
+        # work through expr_symbols (numbers are untouched).
+        return [f'{m.group(1)}.{m.group(2)} {expr_symbols(m.group(3))}']
+    m = re.match(r'^([A-Za-z_]\w*):(.*)$', line)
+    if m:
+        # A label can be alone or share its line with a directive, e.g.
+        # "gPortRomFixupCount: .long 8561" in rom_fixups.s.
+        out = [symbol(m.group(1)) + ':']
+        rest = m.group(2).strip()
+        if rest:
+            out.extend(translate_line('\t' + rest))
+        return out
+    m = re.match(r'^\s*\.balign\s+(\d+)\s*$', line)
+    if m:
+        return [align_to_p2align(m)]
+    return [line]
+
+
 def translate(text):
     out = []
     for line in text.split('\n'):
-        stripped = line.strip()
-        if 'note.GNU-stack' in line:
-            continue
-        if stripped.startswith('#'):
-            out.append('//' + line.lstrip()[1:])
-            continue
-        if stripped in ('.data', '.section .data', '.section .data.rel.ro'):
-            out.append('\t.section __DATA,__data')
-            continue
-        if stripped in ('.bss', '.section .bss'):
-            out.append('\t.section __DATA,__bss')
-            continue
-        m = re.match(r'^(\s*)\.weak\s+(\w+)\s*$', line)
-        if m:
-            out.append(f'{m.group(1)}.weak_definition {symbol(m.group(2))}')
-            continue
-        m = re.match(r'^(\s*)\.globl\s+(\w+)\s*$', line)
-        if m:
-            out.append(f'{m.group(1)}.globl {symbol(m.group(2))}')
-            continue
-        m = re.match(r'^(\s*)\.set\s+(\w+)\s*,\s*(.*)$', line)
-        if m:
-            out.append(f'{m.group(1)}.set {symbol(m.group(2))}, {expr_symbols(m.group(3))}')
-            continue
-        m = re.match(r'^(\s*)\.(quad|long|short|word|byte)\s+(.*)$', line)
-        if m:
-            # Lists like ".long 0x52d918, 0x10" and symbol expressions both
-            # work through expr_symbols (numbers are untouched).
-            out.append(f'{m.group(1)}.{m.group(2)} {expr_symbols(m.group(3))}')
-            continue
-        m = re.match(r'^([A-Za-z_]\w*):\s*$', line)
-        if m:
-            out.append(symbol(m.group(1)) + ':')
-            continue
-        m = re.match(r'^\s*\.balign\s+(\d+)\s*$', line)
-        if m:
-            out.append(align_to_p2align(m))
-            continue
-        out.append(line)
+        out.extend(translate_line(line))
     return '\n'.join(out)
 
 
