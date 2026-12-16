@@ -1,0 +1,32 @@
+name: iOS
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ios:
+    name: Build unsigned IPA
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v7
+
+      - name: Show the Xcode version
+        run: xcodebuild -version
+
+      - name: Build the app
+        run: make ios-ipa
+
+      - name: Upload the IPA
+        uses: actions/upload-artifact@v7
+        with:
+          name: JVPPBPort-ios-unsigned
+          path: build-JVPPBPort-ios/JVPPBPort-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 30
