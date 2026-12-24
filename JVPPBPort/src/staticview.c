@@ -154,7 +154,7 @@ void PortTableWobble(int *dx, int *dy)
 // dark band, the text, Latios) must line up with its table parts (the
 // Pokémon's portrait over the hole, the ball). It slides between the two.
 #define POPUP_SPOT_X ((PORT_TABLE_WIDTH - PORT_SCREEN_WIDTH) / 2)
-#define POPUP_SPOT_Y ((PORT_TABLE_HEIGHT - PORT_SCREEN_HEIGHT) / 2)
+// (Down the table: the middle of the part that's shown, PortPopupSpot in view.c.)
 #define POPUP_SLIDE_SPEED 8  // pixels per frame
 
 static int SlideTowards(int from, int to)
@@ -166,20 +166,32 @@ static int SlideTowards(int from, int to)
     return to;
 }
 
+int PortSceneFramed(void)
+{
+    return gCurrentPinballGame->ballCatchState == TRAP_CENTER_HOLE
+        || gCurrentPinballGame->captureState == MON_CAPTURE_SPECIAL_STATE_CAPTURE_CUTSCENE
+        || (gMain.modeChangeFlags & MODE_CHANGE_BALL_SAVER);
+}
+
 // `snap`: jump straight there (the first frame of a table after another screen).
 void PortPopupWindow(int cameraX, int cameraY, int snap, int *x, int *y)
 {
-    static int curX, curY;
-    int framed = gCurrentPinballGame->ballCatchState == TRAP_CENTER_HOLE
-              || gCurrentPinballGame->captureState == MON_CAPTURE_SPECIAL_STATE_CAPTURE_CUTSCENE
-              || (gMain.modeChangeFlags & MODE_CHANGE_BALL_SAVER);
+    // (curY counts from the spot pop-ups go to, which moves with the
+    // camera when only part of the table is shown.)
+    static int curX, curY, lastAnswer;
+    int framed = PortSceneFramed();
+    int answer = gMain.shopPanelActive || PortGameChoiceOpen();
+    int spot = PortPopupSpot(answer);
     int targetX = framed ? cameraX : POPUP_SPOT_X;
-    int targetY = framed ? cameraY : POPUP_SPOT_Y;
+    int targetY = framed ? cameraY - spot : 0;
 
+    if (answer != lastAnswer)
+        snap = TRUE;  // (SPLIT: a shop opens on the other screen)
+    lastAnswer = answer;
     curX = snap ? targetX : SlideTowards(curX, targetX);
     curY = snap ? targetY : SlideTowards(curY, targetY);
     *x = curX;
-    *y = curY;
+    *y = spot + curY;
 }
 
 // The pause panel (sprite groups SG_PAUSE_*, used for nothing else on the
@@ -198,7 +210,7 @@ int PortPauseSprite(int index)
 void PortPauseSpot(int *x, int *y)
 {
     *x = POPUP_SPOT_X;
-    *y = POPUP_SPOT_Y;
+    *y = PortPopupSpot(TRUE);
 }
 
 // The HUD (score row; mode timer) is drawn where it is on the GBA when the
@@ -208,8 +220,12 @@ void PortPauseSpot(int *x, int *y)
 // corner of that bottom GBA screen.
 void PortHudSpot(int *x, int *y)
 {
+    int top, bottom;
+
     *x = POPUP_SPOT_X;
     *y = gBoardConfig.fieldLayout.cameraScrollMaxY - 80;  // the camera's lowest top edge
+    if (PortHudFollows(&top, &bottom))
+        *y = bottom - PORT_SCREEN_HEIGHT;  // the bottom of the part that's shown
 }
 
 // The timer's map cells hold the timer (and not, say, part of a panel).

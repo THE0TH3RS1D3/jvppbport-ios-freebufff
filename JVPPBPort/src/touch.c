@@ -1,4 +1,4 @@
-// JVPPBPort: the touch screen (Android and iOS). An "arcade cabinet" design:
+// JVPPBPort: the touch screen (Android). An "arcade cabinet" design:
 // - While a game is on, the screen is the game's canvas (the table, 256x448)
 //   at the top, centered, with a cabinet strip under it holding two big
 //   round chrome flipper buttons and a pause button between them. Menus and
@@ -50,6 +50,17 @@
 //   when entering a name, picks the evolution... (the Pokédex list is
 //   dragged instead: a finger there works as a held mouse button)
 //
+// - Screens that are square or wider (handhelds, PortWideScreen): there is
+//   no room for a strip, so the game's picture takes the whole height, the
+//   round flipper buttons go into the bottom corners (see-through where they
+//   lie over the table) and the pause button into the top right corner. With a
+//   game controller there (as those handhelds have built in), TOUCH is OFF
+//   until chosen otherwise.
+// - A second screen (view.c) is laid out here too, as a surface of its own:
+//   with the table across both screens its halves are the flippers as in
+//   ZONES; with the score panel on it, the strip with the buttons is under the
+//   panel. Fingers there come in through PortSecondFinger.
+//
 // The canvas pixels here are "screen pixels": the whole screen, of which the
 // game's canvas is a part (at CanvasX(), CanvasY()). Fingers come in as fractions of
 // the window. On iOS the screen's top and bottom safe areas (notch, Dynamic
@@ -71,8 +82,9 @@
 #include "jvppbport.h"
 
 #define MIN_STRIP 96       // the cabinet strip is at least this tall
-#define MAX_SCREEN_W 640
-#define MAX_SCREEN_H 1280
+#define MAX_SCREEN_W PORT_MENU_MAX_W
+#define MAX_SCREEN_H PORT_MENU_MAX_H
+#define SECOND_FINGERS 1000  // the second screen's finger numbers start here
 #define SWIPE_MIN 20       // screen pixels a finger must move to tilt (or swipe in a menu)
 #define SWIPE_STEP 24      // in a menu, one more D-pad press each time a swipe goes this much further
 #define TILT_FRAMES 6      // a tilt holds its action this long, like a key tap
@@ -105,23 +117,52 @@ static struct
     int steps;     // a menu swipe: D-pad presses made so far
     bool8 held;    // a menu finger on the Pokédex list or its bar: a held mouse button
     uint32_t frame0;  // the frame it went down on (for the touch log)
+    int8_t surface;   // the screen it's on (0, or 1: the second one)
 } sFingers[MAX_FINGERS];
 static int sFingerCount;
 
 static int sEnabled = -1;
-static int sScreenW, sScreenH;  // the whole screen, in screen pixels
-static int sWindowW, sWindowH;  // the window (or the shape being tried on a PC)
 static int sInsetTop, sInsetBottom;  // safe area of the window, in window pixels (iOS)
-static int sPadTop, sPadBottom;      // the same, in screen pixels (Layout)
-static int sGameX;              // the game's canvas in a game: (sGameX, 0)
-static uint32_t sScreen[MAX_SCREEN_W * MAX_SCREEN_H];
 static int sTiltAction = -1, sTiltFrames;
 static bool8 sPausePressed;
 static int sSapphire;           // the cabinet's color follows the last main table
-static int sControls = -1;      // PORT_TOUCH_* (-1: not read yet)
+static int sControls = -1;      // PORT_TOUCH_* (-1: not read yet, -2: never chosen)
 
-// Layout of the strip (worked out by Layout()).
-static int sStripY, sButtonR, sLeftX, sRightX, sButtonY, sPauseR;
+// A screen's layout. S is the one being drawn or touched: the window's
+// (surface 0), or the second screen's for a moment.
+static struct Surface
+{
+    int screenW, screenH;  // the whole screen, in screen pixels
+    int windowW, windowH;  // the window (or the shape being tried on a PC)
+    int gameX;             // the game's canvas in a game: (gameX, 0)
+    int padTop, padBottom; // safe area of this screen, in screen pixels (iOS)
+    uint32_t *pixels;
+    // The canvas last shown (the part of it this screen has, view.c).
+    int canvasW, canvasH;
+    int alignHinge;        // this half has a matched scale or a manual size
+    // The strip (worked out by Layout()).
+    int stripY, buttonR, leftX, rightX, buttonY, pauseR;
+} sSurfaces[2] = {
+    {.canvasW = PORT_CANVAS_WIDTH, .canvasH = PORT_CANVAS_HEIGHT},
+    {.canvasW = PORT_CANVAS_WIDTH, .canvasH = PORT_CANVAS_HEIGHT},
+}, *S = &sSurfaces[0];
+#define SECOND (S == &sSurfaces[1])
+#define sScreenW (S->screenW)
+#define sScreenH (S->screenH)
+#define sWindowW (S->windowW)
+#define sWindowH (S->windowH)
+#define sGameX (S->gameX)
+#define sPadTop (S->padTop)
+#define sPadBottom (S->padBottom)
+#define sScreen (S->pixels)
+#define sCanvasW (S->canvasW)
+#define sCanvasH (S->canvasH)
+#define sStripY (S->stripY)
+#define sButtonR (S->buttonR)
+#define sLeftX (S->leftX)
+#define sRightX (S->rightX)
+#define sButtonY (S->buttonY)
+#define sPauseR (S->pauseR)
 
 #define MENU_BACK_X 12      // menus' BACK button (in from the screen's rounded corner)
 #define MENU_BACK_Y 16
@@ -152,9 +193,12 @@ int PortTouchControls(void)
         return PORT_TOUCH_OFF;
     if (sControls < 0)
     {
-        sControls = PortSettingGetInt("Controls", "TouchButtons", PORT_TOUCH_BUTTONS);
+        if (sControls == -1)
+            sControls = PortSettingGetInt("Controls", "TouchButtons", -2);
         if (sControls < PORT_TOUCH_OFF || sControls > PORT_TOUCH_PLAIN)
-            sControls = PORT_TOUCH_BUTTONS;
+            sControls = -2;
+        if (sControls < 0)
+            return PortWideScreen(sSurfaces[0].windowW, sSurfaces[0].windowH) && PortPadCount() > 0 ? PORT_TOUCH_OFF : PORT_TOUCH_BUTTONS;
     }
     return sControls;
 }
@@ -167,18 +211,31 @@ void PortSetTouchControls(int mode)
     PortTouchReset();
 }
 
+static int HasButtons(void);
+static int GameOn(void);
+
+// The screen is laid out as a wide one: no strip under the table.
+static int Wide(void)
+{
+    return !SECOND && PortWideScreen(sWindowW, sWindowH);
+}
+
 // Whole-number scales for this window (Options -> SCREEN -> SCALE): at most
 // what leaves the table and the cabinet strip on screen, at least what the
 // picture buffers can hold. *max is below *min if none works.
 void PortTouchScaleRange(int *min, int *max)
 {
     int w = sWindowW > 0 ? sWindowW : PORT_CANVAS_WIDTH, h = sWindowH > 0 ? sWindowH : PORT_CANVAS_HEIGHT + MIN_STRIP;
-    int usableH = h - sInsetTop - sInsetBottom;
+    int lines = PortDualMode() == PORT_DUAL_SPLIT ? PORT_SPLIT_MIN  // (this screen has only a part of the table)
+                : PortViewMode() == PORT_VIEW_CAMERA && Wide() ? PORT_SCREEN_HEIGHT : PORT_CANVAS_HEIGHT;
+    int usableH = h - (SECOND ? 0 : sInsetTop + sInsetBottom);
 
     if (usableH < 1)
         usableH = h;
-    *max = w / PORT_CANVAS_WIDTH < usableH / (PORT_CANVAS_HEIGHT + MIN_STRIP)
-               ? w / PORT_CANVAS_WIDTH : usableH / (PORT_CANVAS_HEIGHT + MIN_STRIP);
+    if (!Wide())
+        lines += MIN_STRIP;
+
+    *max = w / PORT_CANVAS_WIDTH < usableH / lines ? w / PORT_CANVAS_WIDTH : usableH / lines;
     for (*min = 1; w / *min > MAX_SCREEN_W || h / *min > MAX_SCREEN_H; ++*min)
         ;
 }
@@ -194,12 +251,17 @@ void PortTouchSetSafeArea(int left, int top, int right, int bottom)
     sInsetBottom = bottom > 0 ? bottom : 0;
 }
 
-// The whole-number scale in use, 0 for FILL (or if none works for this window).
-static int LayoutScale(void)
+// The whole-number scale in use, 0 for FILL (or if none works for this
+// window, or for this many lines of picture).
+static int LayoutScale(int lines)
 {
-    int min, max, n = PortScaleMode();
+    int min, max, n = PortLayoutScale();
 
+    if (SECOND)
+        return 0;
     PortTouchScaleRange(&min, &max);
+    if (max > sWindowH / lines)
+        max = sWindowH / lines;  // (a menu, or the whole table, where CAMERA's or SPLIT's few lines allow more)
     if (n == 0 || max < min)
         return 0;
     if (n == PORT_SCALE_SNAP)
@@ -207,83 +269,163 @@ static int LayoutScale(void)
     return n < min ? min : n > max ? max : n;
 }
 
-static void Layout(int windowW, int windowH)
+// The screen in canvas pixels, with the window's shape, for a picture
+// gameW wide and at least `lines` tall (the strip included).
+static void FitScreen(int gameW, int lines, int *screenW, int *screenH)
 {
-    int gameW = PORT_CANVAS_WIDTH, gameH = PORT_CANVAS_HEIGHT, n;  // the table's canvas
-    int usableH, contentH, stripH;
+    int n = LayoutScale(lines);
+    int usableH = sWindowH - (SECOND ? 0 : sInsetTop + sInsetBottom);
+    int available;
 
-    if (windowW <= 0 || windowH <= 0)
-        windowW = gameW, windowH = gameH + MIN_STRIP;
-    sWindowW = windowW;
-    sWindowH = windowH;
-    n = LayoutScale();
+    if (usableH < 1)
+        usableH = sWindowH;
     if (n)
     {
         // Whole-number scale: the screen is that many times smaller than
         // the window (the table doesn't grow to fill it; the cabinet does).
-        sScreenW = windowW / n;
-        sScreenH = windowH / n;
-        sPadTop = (sInsetTop + n - 1) / n;
-        sPadBottom = (sInsetBottom + n - 1) / n;
+        *screenW = sWindowW / n;
+        *screenH = sWindowH / n;
     }
     else
     {
-        // The screen in canvas pixels, with the window's shape: as wide as the
-        // table, unless that leaves less than MIN_STRIP under it. On iOS the
+        // As wide as the table, unless that leaves too few lines. On iOS the
         // safe areas must fit outside the table and strip too, so the screen
         // is a little wider than the table when the phone is tall.
-        usableH = windowH - sInsetTop - sInsetBottom;
-        if (usableH < 1)
-            usableH = windowH;
-        sScreenH = (int)((long)gameW * windowH / windowW);
-        contentH = (int)(((long)(gameH + MIN_STRIP) * windowH + usableH - 1) / usableH);
-        if (sScreenH < contentH)
-            sScreenH = contentH;
-        sScreenW = (int)((long)sScreenH * windowW / windowH);
-        sPadTop = 0;
-        sPadBottom = 0;  // worked out below, once the screen is clamped
-    }
-    if (sScreenW < gameW)
-        sScreenW = gameW;
-    if (sScreenW > MAX_SCREEN_W)
-        sScreenW = MAX_SCREEN_W;
-    if (sScreenH > MAX_SCREEN_H)
-        sScreenH = MAX_SCREEN_H;
-    if (!n)
-    {
-        sPadTop = (int)(((long)sInsetTop * sScreenW + windowW - 1) / windowW);
-        sPadBottom = (int)(((long)sInsetBottom * sScreenW) / windowW);
-    }
-    if (sPadTop < 0)
-        sPadTop = 0;
-    if (sPadBottom < 0)
-        sPadBottom = 0;
-    if (sPadTop + sPadBottom > sScreenH - gameH)
-    {
-        // Only for a very short window: keep the table's height first.
-        int excess = sPadTop + sPadBottom - (sScreenH - gameH), cut = sPadBottom < excess ? sPadBottom : excess;
+        int minH = lines;
 
-        sPadBottom -= cut;
+        if (!SECOND && (sInsetTop > 0 || sInsetBottom > 0))
+            minH = (int)(((long)lines * sWindowH + usableH - 1) / usableH);
+        *screenH = (int)((long)gameW * sWindowH / sWindowW);
+        if (*screenH < minH)
+            *screenH = minH;
+        *screenW = (int)((long)*screenH * sWindowW / sWindowH);
+    }
+    if (*screenW < gameW)
+        *screenW = gameW;
+    if (*screenW > MAX_SCREEN_W)
+        *screenW = MAX_SCREEN_W;
+    if (*screenH > MAX_SCREEN_H)
+        *screenH = MAX_SCREEN_H;
+    if (SECOND)
+        S->padTop = S->padBottom = 0;
+    else if (n)
+    {
+        S->padTop = (sInsetTop + n - 1) / n;
+        S->padBottom = (sInsetBottom + n - 1) / n;
+    }
+    else
+    {
+        S->padTop = (int)(((long)sInsetTop * *screenW + sWindowW - 1) / sWindowW);
+        S->padBottom = (int)(((long)sInsetBottom * *screenW) / sWindowW);
+    }
+    available = *screenH - lines;
+    if (S->padTop + S->padBottom > available)
+    {
+        // Only for a very short window: keep the picture's height first.
+        int excess = S->padTop + S->padBottom - available, cut = S->padBottom < excess ? S->padBottom : excess;
+
+        S->padBottom -= cut;
         excess -= cut;
-        sPadTop -= excess;
-        if (sPadTop < 0)
-            sPadTop = 0;
+        S->padTop -= excess;
+        if (S->padTop < 0)
+            S->padTop = 0;
     }
-    contentH = sScreenH - sPadTop - sPadBottom;
-    sGameX = (sScreenW - gameW) / 2;
-    PortSetMenuSize(sScreenW, contentH);  // menus are drawn at the screen's shape (inside the safe area)
+}
 
+// A touch screen that is square or wider (view.c).
+int PortTouchWide(void)
+{
+    return gPortStaticView && PortTouchEnabled() && sSurfaces[0].windowW > 0 && PortWideScreen(sSurfaces[0].windowW, sSurfaces[0].windowH);
+}
+
+// The size of a menu canvas with the screen's shape and at least `lines` lines.
+void PortTouchMenuSize(int lines, int *w, int *h)
+{
+    FitScreen(PORT_CANVAS_WIDTH, lines, w, h);
+}
+
+static int Split(void);
+
+// Size follows the table half even after SWAP.
+int PortTouchPanelSize(void)
+{
+    if (!Split())
+        return 100;
+    return SECOND == PortSwapScreens() ? PortTopSize() : PortBottomSize();
+}
+
+static void Layout(int windowW, int windowH)
+{
+    // (The attract demo shows the game's canvas too.)
+    int game = GameOn() || SECOND || gMain.mainState == STATE_GAME_IDLE;
+    int gameW = game ? sCanvasW : PORT_CANVAS_WIDTH, gameH = game ? sCanvasH : PORT_CANVAS_HEIGHT;
+
+    if (windowW <= 0 || windowH <= 0)
+        windowW = PORT_CANVAS_WIDTH, windowH = PORT_CANVAS_HEIGHT + MIN_STRIP;
+    sWindowW = windowW;
+    sWindowH = windowH;
+    if (!SECOND)
+    {
+        // What the game's picture may take (view.c), and the menus' size.
+        int w, h, viewH = windowH - (Wide() || !HasButtons() ? 0 : (int)((long)MIN_STRIP * windowW / PORT_CANVAS_WIDTH));
+
+        if (sInsetTop > 0 || sInsetBottom > 0)
+        {
+            viewH -= sInsetTop + sInsetBottom;
+            if (viewH < 1)
+                viewH = windowH;
+        }
+        PortViewArea(windowW, viewH);
+        FitScreen(PORT_CANVAS_WIDTH, PORT_CANVAS_HEIGHT + (Wide() ? 0 : MIN_STRIP), &w, &h);
+        PortSetMenuSize(w, h - S->padTop - S->padBottom);  // menus are drawn at the screen's shape inside the safe area
+    }
+    if (game || !Wide())
+        FitScreen(gameW, gameH + (SECOND || Wide() ? 0 : MIN_STRIP), &sScreenW, &sScreenH);
+    else
+        sScreenW = sCanvasW, sScreenH = sCanvasH;  // a menu's canvas is the screen (PortTouchMenuSize)
+    float scale = Split() ? PortPresetScale(SECOND) : 0;
+    if (scale > 0)
+    {
+        sScreenW = SDL_clamp((int)(windowW / scale + 0.5f), gameW, MAX_SCREEN_W);
+        sScreenH = SDL_clamp((int)(windowH / scale + 0.5f), gameH, MAX_SCREEN_H);
+    }
+    // More cabinet around the same table pixels. Scale both axes together.
+    int percent = PortTouchPanelSize();
+    S->alignHinge = scale > 0 || percent < 100;
+    if (percent < 100)
+    {
+        sScreenW = SDL_min(MAX_SCREEN_W, (sScreenW * 100 + percent / 2) / percent);
+        sScreenH = SDL_min(MAX_SCREEN_H, (sScreenH * 100 + percent / 2) / percent);
+    }
+    sGameX = (sScreenW - gameW) / 2;
+    sPauseR = 11;
+
+    if (Wide())
+    {
+        // The flipper buttons in the bottom corners, beside the table if
+        // there's room for them there.
+        sStripY = sScreenH;
+        sButtonR = sScreenH * 18 / 100;
+        if (sGameX >= 2 * 24 && sButtonR > sGameX / 2 - 6)
+            sButtonR = sGameX / 2 - 6;
+        sLeftX = sGameX / 2 > sButtonR + 6 ? sGameX / 2 : sButtonR + 6;
+        sRightX = sScreenW - sLeftX;
+        sButtonY = sScreenH - sPadBottom - sButtonR - (sGameX >= 48 ? sScreenH / 6 : 8);
+        return;
+    }
     sStripY = sPadTop + gameH;
-    stripH = sScreenH - sPadBottom - sStripY;
-    sButtonR = (stripH - 22) / 2;
-    if (sButtonR > sScreenW * 16 / 100)
-        sButtonR = sScreenW * 16 / 100;
-    if (sButtonR < 4)
-        sButtonR = 4;
-    sButtonY = sStripY + 4 + stripH / 2 - 4;
+    {
+        int stripH = sScreenH - sPadBottom - sStripY;
+
+        sButtonR = (stripH - 22) / 2;
+        if (sButtonR > sScreenW * 16 / 100)
+            sButtonR = sScreenW * 16 / 100;
+        if (sButtonR < 4)
+            sButtonR = 4;
+        sButtonY = sStripY + 4 + stripH / 2 - 4;
+    }
     sLeftX = 10 + sButtonR;
     sRightX = sScreenW - 10 - sButtonR;
-    sPauseR = 11;
 }
 
 // Options -> SCALE changed: the same window, laid out for the new scale.
@@ -313,6 +455,8 @@ static int MartOpen(void)
 // Menus where B goes back: they get a BACK button.
 static int MenuBackShown(void)
 {
+    if (Wide() && !PortTouchControls())
+        return FALSE;  // (a controller has its own; the menus have no room to spare)
     switch (gMain.mainState)
     {
     case STATE_OPTIONS:
@@ -326,17 +470,15 @@ static int MenuBackShown(void)
     return FALSE;
 }
 
-// The canvas last shown, and where it is on the screen: at the top in a
-// game (in the middle without the on-screen controls); else centered (a
-// menu canvas is the screen's size and fills it).
-static int sCanvasW = PORT_CANVAS_WIDTH, sCanvasH = PORT_CANVAS_HEIGHT;
-
 // The cabinet's round buttons are on.
 static int HasButtons(void)
 {
     return PortTouchControls() == PORT_TOUCH_BUTTONS || PortTouchControls() == PORT_TOUCH_PLAIN;
 }
 
+// The canvas last shown is at the top in a game (in the middle without the
+// on-screen controls); else centered (a menu canvas is the screen's size and
+// fills it).
 static int CanvasX(void)
 {
     return (sScreenW - sCanvasW) / 2;
@@ -346,15 +488,43 @@ static int CanvasY(void)
 {
     int top = sPadTop, bottom = sScreenH - sPadBottom;
 
-    if (GameOn() && HasButtons())
+    if (Split() && S->alignHinge)
+        return SECOND == PortSwapScreens() ? sScreenH - sCanvasH : 0;
+    if (SECOND)
+        return 0;
+    if (GameOn() && HasButtons() && !Wide())
         return top;
     return top + (bottom - top - sCanvasH) / 2;
 }
 
+// The part of the game's canvas this screen shows (all zero: none of it).
+static struct PortRect ViewPart(void)
+{
+    struct PortRect r;
+
+    if (!SECOND)
+        return *PortViewRect();
+    if (PortSecondView(&r) != PORT_SECOND_TABLE)
+        memset(&r, 0, sizeof(r));
+    return r;
+}
+
+// A screen position, as a place on the game's canvas.
+static void ToCanvas(float x, float y, int *cx, int *cy)
+{
+    struct PortRect r = ViewPart();
+
+    *cx = (int)x - CanvasX() + r.x;
+    *cy = (int)y - CanvasY() + r.y;
+}
+
 // ZONES: the pause button's middle, in the top right corner (in the black
 // above the table where there's room).
+// (On wide and split screens in the left one: the game's timer is on the right.)
 static int CornerX(void)
 {
+    if (Wide() || SECOND)
+        return 5 + sPauseR;
     return sScreenW - MENU_BACK_X - sPauseR;
 }
 
@@ -362,12 +532,34 @@ static int CornerY(void)
 {
     int y = sPadTop + (CanvasY() - sPadTop) / 2;
 
+    if (Wide() || SECOND)
+        return sPadTop + 5 + sPauseR;
+
     return y < sPadTop + MENU_BACK_Y + sPauseR ? y : sPadTop + MENU_BACK_Y + sPauseR;
+}
+
+// The screen's halves are the flippers: ZONES, or the table across two screens.
+static int Split(void)
+{
+    struct PortRect r;
+
+    return GameOn() && PortSecondView(&r) == PORT_SECOND_TABLE;
 }
 
 static int Zones(void)
 {
-    return GameOn() && PortTouchControls() == PORT_TOUCH_ZONES;
+    return GameOn() && (PortTouchControls() == PORT_TOUCH_ZONES || (PortTouchControls() && Split()));
+}
+
+// The pause button is in the top right corner (with two screens, the second
+// one's: the lower screen is the one at hand).
+static int CornerShown(void)
+{
+    if (!GameOn() || !PortTouchControls() || MartOpen())
+        return FALSE;
+    if (Split())
+        return SECOND != PortSwapScreens();
+    return !SECOND && (Zones() || Wide());
 }
 
 // Where the game's canvas last shown is on the screen (for the LCD filter).
@@ -379,9 +571,38 @@ void PortTouchCanvasRect(int *x, int *y, int *w, int *h)
     *h = sCanvasH;
 }
 
+void PortTouchSecondCanvasRect(int *x, int *y, int *w, int *h)
+{
+    S = &sSurfaces[1];
+    PortTouchCanvasRect(x, y, w, h);
+    S = &sSurfaces[0];
+}
+
 void PortTouchSetWindow(int windowW, int windowH)
 {
     Layout(windowW, windowH);
+}
+
+// The view (Options -> VIEW, a pop-up...) changed how much of the canvas is shown.
+static void SetCanvasSize(int w, int h)
+{
+    static struct Surface last[2];
+    static int lastSize[2];
+    static float lastScale[2];
+    float scale = Split() ? PortPresetScale(SECOND) : 0;
+    struct Surface *l = &last[SECOND];
+    int game = (GameOn() || gMain.mainState == STATE_GAME_IDLE) | PortTouchControls() << 1;
+
+    sCanvasW = w;
+    sCanvasH = h;
+    if (lastScale[SECOND] == scale && lastSize[SECOND] == PortTouchPanelSize()
+        && l->canvasW == w && l->canvasH == h && l->windowW == sWindowW && l->windowH == sWindowH && l->gameX == game)
+        return;
+    lastScale[SECOND] = scale;
+    lastSize[SECOND] = PortTouchPanelSize();
+    *l = *S;
+    l->gameX = game;
+    Layout(sWindowW, sWindowH);
 }
 
 #ifndef __ANDROID__
@@ -406,6 +627,10 @@ void PortTouchScreenSize(int *w, int *h)
 }
 
 // ---- Drawing ----
+
+// While set, Plot mixes half of what's there into what it draws (buttons
+// lying over the table).
+static bool8 sSeeThrough;
 
 static uint32_t Mix(uint32_t a, uint32_t b, int t, int n)  // a..b, t of n
 {
@@ -433,7 +658,7 @@ static uint32_t Gradient(uint32_t c0, uint32_t c1, uint32_t c2, int mid, int t, 
 static void Plot(int x, int y, uint32_t c)
 {
     if (x >= 0 && x < sScreenW && y >= 0 && y < sScreenH)
-        sScreen[y * sScreenW + x] = c;
+        sScreen[y * sScreenW + x] = sSeeThrough ? 0xFF000000 | (((c >> 1) & 0x7F7F7F) + ((sScreen[y * sScreenW + x] >> 1) & 0x7F7F7F)) : c;
 }
 
 static void Box(int x, int y, int w, int h, uint32_t c)
@@ -473,14 +698,85 @@ static void Cabinet(void)
     }
 }
 
+static void DrawRoundButton(int cx, int cy, int r, int pressed, int shadowed);
+static void DrawFlipper(int cx, int cy, int r, int dir, int up);
+
+// The round buttons and the flippers on them are on screen all the time and
+// take a square root or two per pixel, so each is drawn once, kept as a
+// picture, and stamped from that.
+enum { STAMP_BUTTON, STAMP_BUTTON_PLAIN, STAMP_FLIPPER };  // PLAIN: without its shadow
+#define STAMP_COUNT 16
+static struct Stamp
+{
+    int kind, r, a, b;  // what it shows (a, b: the drawing function's last arguments)
+    int size;           // size x size pixels, its middle at size / 2; 0: an empty place
+    uint32_t *pixels;   // alpha 0: nothing there
+} sStamps[STAMP_COUNT];
+
+static const struct Stamp *GetStamp(int kind, int r, int a, int b)
+{
+    static int next;
+    struct Surface picture = {0}, *shown = S;
+    struct Stamp *s;
+    int i, seeThrough = sSeeThrough;
+
+    for (i = 0; i < STAMP_COUNT; i++)
+    {
+        s = &sStamps[i];
+        if (s->size && s->kind == kind && s->r == r && s->a == a && s->b == b)
+            return s;
+    }
+    s = &sStamps[next++ % STAMP_COUNT];
+    free(s->pixels);
+    *s = (struct Stamp){kind, r, a, b, 2 * r + 12, calloc((2 * r + 12) * (2 * r + 12), 4)};
+    // Drawn by the usual functions, on a little screen of its own.
+    picture.screenW = picture.screenH = s->size;
+    picture.pixels = s->pixels;
+    S = &picture;
+    sSeeThrough = FALSE;
+    if (kind == STAMP_FLIPPER)
+        DrawFlipper(s->size / 2, s->size / 2, r, a, b);
+    else
+        DrawRoundButton(s->size / 2, s->size / 2, r, a, kind == STAMP_BUTTON);
+    sSeeThrough = seeThrough;
+    S = shown;
+    return s;
+}
+
+static void PutStamp(const struct Stamp *s, int cx, int cy)
+{
+    int x, y, x0 = cx - s->size / 2, y0 = cy - s->size / 2;
+    int from = x0 < 0 ? -x0 : 0, to = x0 + s->size > sScreenW ? sScreenW - x0 : s->size;
+
+    for (y = 0; y < s->size; y++)
+    {
+        const uint32_t *in = &s->pixels[y * s->size];
+        uint32_t *out = &sScreen[(y0 + y) * sScreenW + x0];
+
+        if (y0 + y < 0 || y0 + y >= sScreenH)
+            continue;
+        for (x = from; x < to; x++)
+        {
+            uint32_t c = sSeeThrough ? 0xFF000000 | (((in[x] >> 1) & 0x7F7F7F) + ((out[x] >> 1) & 0x7F7F7F)) : in[x];
+
+            out[x] = in[x] ? c : out[x];
+        }
+    }
+}
+
 // A round button lit from the top left; pressed = sunk in and yellow.
 static void RoundButton(int cx, int cy, int r, int pressed)
+{
+    PutStamp(GetStamp(sSeeThrough ? STAMP_BUTTON_PLAIN : STAMP_BUTTON, r, pressed, 0), cx, cy);
+}
+
+static void DrawRoundButton(int cx, int cy, int r, int pressed, int shadowed)
 {
     int x, y, sink = pressed ? 3 : 0;
     uint32_t shadow = 0xFF28000A;
 
     // The hole's shadow under the button (smaller when pressed).
-    for (y = -r; y <= r; y++)
+    for (y = -r; y <= r && shadowed; y++)
         for (x = -r; x <= r; x++)
             if (x * x + y * y <= r * r)
                 Plot(cx + x, cy + y + 4, shadow);
@@ -523,6 +819,19 @@ static double SegmentDistance(double px, double py, double ax, double ay, double
 // blue, round at the pivot and narrow at the tip. dir 1 = pivot on the left.
 static void Flipper(int cx, int cy, int r, int dir, int up)
 {
+    double len = r * 1.25, ax = cx - dir * len / 2, ay = cy - (up ? -len * 0.12 : len * 0.12);
+    int x, y;
+
+    PutStamp(GetStamp(STAMP_FLIPPER, r, dir, up), cx, cy);
+    // The pivot.
+    for (y = -3; y <= 3; y++)
+        for (x = -3; x <= 3; x++)
+            if (x * x + y * y <= 6)
+                Plot((int)ax + x, (int)ay + y, x * x + y * y <= 2 ? 0xFF2858A8 : 0xFF8FB0E0);
+}
+
+static void DrawFlipper(int cx, int cy, int r, int dir, int up)
+{
     double len = r * 1.25, angle = (up ? -28.0 : 24.0) * 3.14159265 / 180.0;
     double ax = cx - dir * len / 2, ay = cy - (up ? -len * 0.12 : len * 0.12);
     double bx = ax + dir * len * SDL_cos(angle), by = ay + len * SDL_sin(angle);
@@ -543,11 +852,6 @@ static void Flipper(int cx, int cy, int r, int dir, int up)
                 Plot(x, y, y < ay + (by - ay) * t - w * 0.2 ? 0xFFF8FBFF : 0xFFC8DAF4);
         }
     }
-    // The pivot.
-    for (y = -3; y <= 3; y++)
-        for (x = -3; x <= 3; x++)
-            if (x * x + y * y <= 6)
-                Plot((int)ax + x, (int)ay + y, x * x + y * y <= 2 ? 0xFF2858A8 : 0xFF8FB0E0);
 }
 
 static void PauseButton(int cx, int cy, int r, int pressed)
@@ -563,6 +867,22 @@ static void PauseButton(int cx, int cy, int r, int pressed)
         }
     Box(cx - 4, cy - 5, 3, 10, 0xFFFFFFFF);
     Box(cx + 2, cy - 5, 3, 10, 0xFFFFFFFF);
+}
+
+// BACK on wide screens: the pause button's circle with an arrow.
+static void BackArrow(int cx, int cy, int r, int pressed)
+{
+    int x, y;
+
+    for (y = -r; y <= r; y++)
+        for (x = -r; x <= r; x++)
+        {
+            int d2 = x * x + y * y;
+            if (d2 <= r * r)
+                Plot(cx + x, cy + y, d2 > (r - 2) * (r - 2) ? 0xFFB8BEC6 : pressed ? 0xFF606060 : 0xFF301018);
+        }
+    for (x = 0; x < 7; x++)
+        Box(cx - 5 + x, cy - (x < 5 ? x : 1), 1, x < 5 ? 2 * x + 1 : 3, 0xFFFFFFFF);
 }
 
 // A labelled button (BACK): dark, chrome-rimmed, rounded; pressed = lighter.
@@ -660,9 +980,11 @@ static void ShopOverlay(void)
 
     if (!arrows)
         return;
+    if (SECOND && !Split())
+        return;  // (the panel is on the other screen)
     PortScreenToCanvas(0, 0, &x, &y);
-    x += CanvasX();
-    y += CanvasY();
+    x += CanvasX() - ViewPart().x;
+    y += CanvasY() - ViewPart().y;
     if (arrows & PORT_SHOP_SIDE)
     {
         int left = ZoneHeld(ZONE_LEFT), right = ZoneHeld(ZONE_RIGHT);
@@ -693,9 +1015,12 @@ static int ShopZoneAt(float fx, float fy)
 
     if (!arrows)
         return ZONE_NONE;
+    if (SECOND && !Split())
+        return ZONE_NONE;
     PortScreenToCanvas(0, 0, &x, &y);
-    sx = (int)fx - CanvasX() - x;
-    sy = (int)fy - CanvasY() - y;
+    ToCanvas(fx, fy, &sx, &sy);
+    sx -= x;
+    sy -= y;
     if ((arrows & PORT_SHOP_BACK) && sx >= 120 - SHOP_BACK_W / 2 - 6 && sx < 120 + SHOP_BACK_W / 2 + 6
         && sy >= SHOP_BACK_Y - SHOP_BACK_H / 2 - 6 && sy < SHOP_BACK_Y + SHOP_BACK_H / 2 + 6)
         return ZONE_PAUSE;
@@ -736,14 +1061,20 @@ const uint32_t *PortTouchCompose(const uint32_t *canvas, int w, int h, int dx, i
 {
     int y, field;
 
-    if (!sScreenW)
-        Layout(0, 0);
+    if (!sScreen)
+        sScreen = calloc(MAX_SCREEN_W * MAX_SCREEN_H, 4);
+    SetCanvasSize(w, h);
     if (gMain.selectedField == FIELD_RUBY || gMain.selectedField == FIELD_SAPPHIRE)
         sSapphire = gMain.selectedField == FIELD_SAPPHIRE;
     else if (PortLastTable(&field))
         sSapphire = field == FIELD_SAPPHIRE;
-    sCanvasW = w;
-    sCanvasH = h;
+    if (SECOND && !GameOn())
+    {
+        Cabinet();
+        for (y = 0; y < h && y < sScreenH; y++)
+            memcpy(&sScreen[y * sScreenW + sGameX], &canvas[y * w], w * 4);
+        return sScreen;
+    }
     if (!GameOn())
     {
         if (w == sScreenW && h == sScreenH && !MenuBackShown())
@@ -752,7 +1083,9 @@ const uint32_t *PortTouchCompose(const uint32_t *canvas, int w, int h, int dx, i
         for (y = 0; y < h && CanvasY() + y < sScreenH; y++)
             if (CanvasX() >= 0 && CanvasX() + w <= sScreenW)
                 memcpy(&sScreen[(CanvasY() + y) * sScreenW + CanvasX()], &canvas[y * w], w * 4);
-        if (MenuBackShown())
+        if (MenuBackShown() && Wide())
+            BackArrow(5 + sPauseR, sPadTop + 5 + sPauseR, sPauseR, ZoneHeld(ZONE_PAUSE));
+        else if (MenuBackShown())
             TextButton(MENU_BACK_X, sPadTop + MENU_BACK_Y, MENU_BACK_W, MENU_BACK_H, "< BACK", ZoneHeld(ZONE_PAUSE));
         {
             int dir, cx, cy, zone;
@@ -768,7 +1101,7 @@ const uint32_t *PortTouchCompose(const uint32_t *canvas, int w, int h, int dx, i
         }
         return sScreen;
     }
-    if (Zones())
+    if (Zones() && !Split())
         memset(sScreen, 0, sScreenW * sScreenH * 4);
     else
         Cabinet();
@@ -785,9 +1118,9 @@ const uint32_t *PortTouchCompose(const uint32_t *canvas, int w, int h, int dx, i
         if (n > 0)
             memcpy(&sScreen[y0 * sScreenW + x0], &canvas[y * w + from], n * 4);
     }
-    if (Zones())
+    if (Zones() && !Split() && !SECOND)
     {
-        if (!MartOpen())
+        if (CornerShown())
             PauseButton(CornerX(), CornerY(), sPauseR, ZoneHeld(ZONE_PAUSE));
         ShopOverlay();
         return sScreen;
@@ -797,7 +1130,27 @@ const uint32_t *PortTouchCompose(const uint32_t *canvas, int w, int h, int dx, i
         ChromeBox(sGameX - 3, CanvasY(), 3, h, 1);
         ChromeBox(sGameX + w, CanvasY(), 3, h, 1);
     }
-    ChromeBox(0, CanvasY() + h, sScreenW, 3, 0);
+    if (CanvasY() + h < sScreenH)
+        ChromeBox(0, CanvasY() + h, sScreenW, 3, 0);
+    if (Split() || (PortTouchControls() && Wide()))
+    {
+        if (HasButtons() && !Split() && PortDualMode() != PORT_DUAL_SCORE)
+        {
+            sSeeThrough = sLeftX + sButtonR > sGameX;
+            RoundButton(sLeftX, sButtonY, sButtonR, ZoneHeld(ZONE_LEFT));
+            RoundButton(sRightX, sButtonY, sButtonR, ZoneHeld(ZONE_RIGHT));
+            if (PortTouchControls() == PORT_TOUCH_BUTTONS)
+            {
+                Flipper(sLeftX, sButtonY + (ZoneHeld(ZONE_LEFT) ? 3 : 0), sButtonR, 1, ZoneHeld(ZONE_LEFT));
+                Flipper(sRightX, sButtonY + (ZoneHeld(ZONE_RIGHT) ? 3 : 0), sButtonR, -1, ZoneHeld(ZONE_RIGHT));
+            }
+            sSeeThrough = FALSE;
+        }
+        if (CornerShown())
+            PauseButton(CornerX(), CornerY(), sPauseR, ZoneHeld(ZONE_PAUSE));
+        ShopOverlay();
+        return sScreen;
+    }
     if (!PortTouchControls())
     {
         if (CanvasY() >= 3)
@@ -823,6 +1176,32 @@ const uint32_t *PortTouchCompose(const uint32_t *canvas, int w, int h, int dx, i
     return sScreen;
 }
 
+// The second screen (windowW x windowH pixels): the game's table part or the
+// score panel `canvas` (w x h), with the strip under the panel. Its size
+// comes out in *screenW, *screenH.
+const uint32_t *PortTouchComposeSecond(int windowW, int windowH, const uint32_t *canvas, int w, int h, int *screenW, int *screenH)
+{
+    const uint32_t *out;
+
+    S = &sSurfaces[1];
+    sWindowW = windowW;
+    sWindowH = windowH;
+    out = PortTouchCompose(canvas, w, h, 0, 0);
+    *screenW = sScreenW;
+    *screenH = sScreenH;
+    S = &sSurfaces[0];
+    return out;
+}
+
+// The score panel's height when it's 320 wide on a screen of this shape:
+// all of it, or what the strip leaves.
+int PortTouchPanelHeight(int windowW, int windowH, int panelW)
+{
+    int h = (int)((long)panelW * windowH / windowW);
+
+    return HasButtons() || PortTouchControls() == PORT_TOUCH_ZONES ? h - h * 45 / 100 : h;
+}
+
 // ---- Fingers ----
 
 static int Playing(void)
@@ -834,7 +1213,11 @@ static int Playing(void)
 // generous, it's a small sprite).
 static int SpoinkAt(float x, float y)
 {
-    int tx = (int)x - sGameX, ty = (int)y - CanvasY();
+    int tx, ty;
+
+    if (SECOND && !Split())
+        return FALSE;
+    ToCanvas(x, y, &tx, &ty);
 
     return gMain.selectedField < MAIN_FIELD_COUNT && tx >= 218 && tx < PORT_CANVAS_WIDTH && ty >= 356 && ty < 444;
 }
@@ -849,6 +1232,19 @@ static int StripSlack(void)
     return slack < 4 ? 4 : slack;
 }
 
+// BUTTONS on a wide screen: the round button in a bottom corner (and a bit
+// around it), or the bar beside the table above and below it.
+static int WideButtonAt(float x, float y)
+{
+    // (None on this screen when the score panel's has them.)
+    int side = x < sScreenW / 2 ? -1 : 1;
+    int dx = (int)x - (side < 0 ? sLeftX : sRightX), dy = (int)y - sButtonY, r = sButtonR * 13 / 10;
+
+    if (dx * dx + dy * dy > r * r && !(sGameX >= 48 && y > sScreenH / 4 && (x < sGameX || x >= sScreenW - sGameX)))
+        return ZONE_NONE;
+    return side < 0 ? ZONE_LEFT : ZONE_RIGHT;
+}
+
 // BUTTONS while playing: the flipper button at this place (the strip's
 // left / right part, or the slack just above it), else ZONE_NONE. Never the
 // pause button (nor the gap beside it) or Spoink. Used at touch-down for the
@@ -857,7 +1253,11 @@ static int FlipperAt(float x, float y)
 {
     int dx = (int)x - sScreenW / 2, r = sPauseR + PAUSE_SLACK;
 
-    if (!HasButtons() || !Playing() || y < sStripY - StripSlack())
+    if (!HasButtons() || !Playing())
+        return ZONE_NONE;
+    if (Wide())
+        return WideButtonAt(x, y);
+    if (y < sStripY - StripSlack())
         return ZONE_NONE;
     if (y < sStripY && SpoinkAt(x, y))
         return ZONE_NONE;
@@ -870,9 +1270,15 @@ static int ZoneAt(float x, float y)
 {
     int dx = (int)x - sScreenW / 2, dy = (int)y - sButtonY, r = sPauseR + PAUSE_SLACK, zone;
 
+    if (SECOND && (!GameOn() || (!Split() && y < sStripY)))
+        return GameOn() && Playing() && PortTouchControls() ? ZONE_SWIPE : ZONE_NONE;  // the panel: swipes tilt
+    if (SECOND && !Split() && !PortTouchControls())
+        return ZONE_NONE;
     if (!GameOn())
     {
-        if (MenuBackShown() && x >= MENU_BACK_X - 8 && x < MENU_BACK_X + MENU_BACK_W + 8
+        if (Wide() && MenuBackShown() && x < 2 * sPauseR + 12 && y >= sPadTop && y < sPadTop + 2 * sPauseR + 12)
+            return ZONE_PAUSE;
+        if (!Wide() && MenuBackShown() && x >= MENU_BACK_X - 8 && x < MENU_BACK_X + MENU_BACK_W + 8
             && y >= sPadTop + MENU_BACK_Y - 8 && y < sPadTop + MENU_BACK_Y + MENU_BACK_H + 8)
             return ZONE_PAUSE;  // Esc: back
         for (zone = -1; zone <= 1; zone += 2)
@@ -889,14 +1295,26 @@ static int ZoneAt(float x, float y)
         return zone;
     if (!PortTouchControls())
         return Playing() ? ZONE_SWIPE : ZONE_MOUSE;  // swipes don't tilt then
-    if (Zones())
+    if (CornerShown())
     {
         int cx = (int)x - CornerX(), cy = (int)y - CornerY(), rc = sPauseR + CORNER_SLACK;
 
-        if (!MartOpen() && cx * cx + cy * cy <= rc * rc)
+        if (cx * cx + cy * cy <= rc * rc)
             return ZONE_PAUSE;
+    }
+    if (Zones() && (!SECOND || Split()))
+    {
         if (Playing() && !PortGameChoiceOpen())
             return x < sScreenW / 2 ? ZONE_LEFT : ZONE_RIGHT;
+        return Playing() ? ZONE_SWIPE : ZONE_MOUSE;
+    }
+    if (Wide())
+    {
+        // (The shops' arrows are on the panel; these press Left / Right there.)
+        if ((ShopOpen() || Playing()) && PortDualMode() != PORT_DUAL_SCORE && (zone = WideButtonAt(x, y)) != ZONE_NONE)
+            return zone;
+        if (Playing() && SpoinkAt(x, y))
+            return ZONE_LAUNCH;
         return Playing() ? ZONE_SWIPE : ZONE_MOUSE;
     }
     if (y >= sStripY)
@@ -986,8 +1404,10 @@ static int FindFinger(SDL_FingerID id)
 // canvas's pixels. Returns 1 if *event became one.
 static int AsMouse(SDL_Event *event, int type, float x, float y)
 {
-    int mx = (int)x - CanvasX(), my = (int)y - CanvasY();
+    int mx, my;
     SDL_Event out;
+
+    ToCanvas(x, y, &mx, &my);
 
     memset(&out, 0, sizeof(out));
     out.type = type;
@@ -1093,21 +1513,56 @@ static void ShopArrowUpDown(int dir)
 // cabinet and swipes are used up here (returns 0); fingers that work like
 // the mouse come back as mouse events (returns 1, *event changed); a real
 // mouse's events are moved into the game canvas's pixels.
+// A finger's place on its screen (S).
+static void FingerPlace(const SDL_Event *event, float *x, float *y)
+{
+    float scale;
+
+    if (!SECOND)
+    {
+        PortWindowToPicture(event->tfinger.x, event->tfinger.y, x, y);
+        return;
+    }
+    // As second.c shows it: as big as fits, in the middle.
+    if (sScreenW <= 0 || sScreenH <= 0)
+    {
+        *x = *y = 0;
+        return;
+    }
+    scale = (float)sWindowW / sScreenW < (float)sWindowH / sScreenH ? (float)sWindowW / sScreenW : (float)sWindowH / sScreenH;
+    *x = (event->tfinger.x * sWindowW - (sWindowW - sScreenW * scale) / 2) / scale;
+    *y = (event->tfinger.y * sWindowH - (sWindowH - sScreenH * scale) / 2) / scale;
+}
+
+static int HandleEvent(SDL_Event *event);
+
 int PortTouchEvent(SDL_Event *event)
+{
+    int used;
+
+    if (!PortTouchEnabled())
+        return 1;
+    if (event->type >= SDL_EVENT_FINGER_DOWN && event->type <= SDL_EVENT_FINGER_CANCELED && event->tfinger.touchID == SECOND_FINGERS)
+        S = &sSurfaces[1];
+    used = HandleEvent(event);
+    S = &sSurfaces[0];
+    return used;
+}
+
+static int HandleEvent(SDL_Event *event)
 {
     float x, y;
     int i;
 
-    if (!PortTouchEnabled())
-        return 1;
     switch (event->type)
     {
     case SDL_EVENT_FINGER_DOWN:
-        PortWindowToPicture(event->tfinger.x, event->tfinger.y, &x, &y);
+        FingerPlace(event, &x, &y);
         if (sFingerCount == MAX_FINGERS || FindFinger(event->tfinger.fingerID) >= 0)
             return 0;
         i = sFingerCount++;
         sFingers[i].id = event->tfinger.fingerID;
+        sFingers[i].surface = SECOND;
         sFingers[i].zone = ZoneAt(x, y);
         sFingers[i].x0 = x;
         sFingers[i].y0 = y;
@@ -1121,8 +1576,11 @@ int PortTouchEvent(SDL_Event *event)
         // and its scroll bar it presses at once and drags, as the mouse does.
         if (sFingers[i].zone == ZONE_MOUSE && !ZoneHeld(ZONE_MENU))
         {
+            int cx, cy;
+
             sFingers[i].zone = ZONE_MENU;
-            if (PortMouseDragSpot((int)x - CanvasX(), (int)y - CanvasY()))
+            ToCanvas(x, y, &cx, &cy);
+            if (PortMouseDragSpot(cx, cy))
             {
                 SDL_Event point;
 
@@ -1141,7 +1599,7 @@ int PortTouchEvent(SDL_Event *event)
             ShopArrowUpDown(sFingers[i].zone == ZONE_UP ? 1 : -1);
         return 0;
     case SDL_EVENT_FINGER_MOTION:
-        PortWindowToPicture(event->tfinger.x, event->tfinger.y, &x, &y);
+        FingerPlace(event, &x, &y);
         i = FindFinger(event->tfinger.fingerID);
         if (i < 0)
             return 0;
@@ -1173,7 +1631,7 @@ int PortTouchEvent(SDL_Event *event)
         return 0;
     case SDL_EVENT_FINGER_UP:
     case SDL_EVENT_FINGER_CANCELED:  // (SDL3: the system took the touch away) as a lift
-        PortWindowToPicture(event->tfinger.x, event->tfinger.y, &x, &y);
+        FingerPlace(event, &x, &y);
         i = FindFinger(event->tfinger.fingerID);
         if (i < 0)
             return 0;
@@ -1186,15 +1644,15 @@ int PortTouchEvent(SDL_Event *event)
                 return AsMouse(event, SDL_EVENT_MOUSE_BUTTON_UP, x, y);
             // A tap: in a menu, or on the table while playing (A for the
             // game's prompts; mouse.c presses A for a click there).
-            if ((zone == ZONE_MENU || zone == ZONE_SWIPE) && !swiped)
+            if ((zone == ZONE_MENU || zone == ZONE_SWIPE) && !swiped && (!SECOND || Split()))
                 return ClickAt(event, x, y);
         }
         return 0;
     case SDL_EVENT_MOUSE_MOTION:
         if (event->motion.which == SDL_TOUCH_MOUSEID)
             return 0;  // SDL's own copy of a finger
-        event->motion.x -= CanvasX();
-        event->motion.y -= CanvasY();
+        event->motion.x += ViewPart().x - CanvasX();
+        event->motion.y += ViewPart().y - CanvasY();
         return 1;
     case SDL_EVENT_MOUSE_WHEEL:
         return event->wheel.which != SDL_TOUCH_MOUSEID;
@@ -1202,8 +1660,8 @@ int PortTouchEvent(SDL_Event *event)
     case SDL_EVENT_MOUSE_BUTTON_UP:
         if (event->button.which == SDL_TOUCH_MOUSEID)
             return 0;
-        event->button.x -= CanvasX();
-        event->button.y -= CanvasY();
+        event->button.x += ViewPart().x - CanvasX();
+        event->button.y += ViewPart().y - CanvasY();
         return 1;
     }
     return 1;
@@ -1234,9 +1692,72 @@ static void RunFingerScript(void)
         event.tfinger.fingerID = 1;
         event.tfinger.x = x / sScreenW;
         event.tfinger.y = y / sScreenH;
+        if (kind[0] == '2')
+        {
+            // 2down, 2move, 2up: on the second screen.
+            S = &sSurfaces[1];
+            x /= sScreenW, y /= sScreenH;
+            S = &sSurfaces[0];
+            PortSecondFinger(strcmp(kind, "2down") == 0 ? 0 : strcmp(kind, "2up") == 0 ? 2 : 1, 1, x, y);
+            continue;
+        }
         if (PortTouchEvent(&event))
             PortInputEvent(&event);
     }
+}
+
+// Fingers on the second screen, from Android's own thread (android.c):
+// kept until the game's thread takes them (PortTouchFrame).
+#define QUEUED 64
+static struct { int what, id; float x, y; } sQueue[QUEUED];
+static int sQueueCount;
+static SDL_SpinLock sQueueLock;
+
+// what: 0 down, 1 moved, 2 up; x, y: fractions of the screen.
+void PortSecondFinger(int what, int id, float x, float y)
+{
+    int i;
+
+    SDL_LockSpinlock(&sQueueLock);
+    // A move that hasn't been taken yet is replaced by the newer one.
+    i = sQueueCount - 1;
+    if (!(what == 1 && i >= 0 && sQueue[i].what == 1 && sQueue[i].id == id))
+        i = sQueueCount < QUEUED ? sQueueCount++ : QUEUED - 1;
+    sQueue[i].what = what;
+    sQueue[i].id = id;
+    sQueue[i].x = x;
+    sQueue[i].y = y;
+    SDL_UnlockSpinlock(&sQueueLock);
+}
+
+static void TakeSecondFingers(void)
+{
+    int n, i;
+
+    PortSecondApply();
+    SDL_LockSpinlock(&sQueueLock);
+    n = sQueueCount;
+    SDL_UnlockSpinlock(&sQueueLock);
+    for (i = 0; i < n; i++)
+    {
+        static const int types[] = {SDL_EVENT_FINGER_DOWN, SDL_EVENT_FINGER_MOTION, SDL_EVENT_FINGER_UP};
+        SDL_Event event;
+
+        memset(&event, 0, sizeof(event));
+        SDL_LockSpinlock(&sQueueLock);
+        event.type = types[sQueue[i].what % 3];
+        event.tfinger.touchID = SECOND_FINGERS;
+        event.tfinger.fingerID = SECOND_FINGERS + sQueue[i].id;
+        event.tfinger.x = sQueue[i].x;
+        event.tfinger.y = sQueue[i].y;
+        SDL_UnlockSpinlock(&sQueueLock);
+        if (PortTouchEvent(&event))
+            PortInputEvent(&event);
+    }
+    SDL_LockSpinlock(&sQueueLock);
+    memmove(sQueue, sQueue + n, (sQueueCount - n) * sizeof(sQueue[0]));
+    sQueueCount -= n;
+    SDL_UnlockSpinlock(&sQueueLock);
 }
 
 int PortTouchFrame(void)
@@ -1244,6 +1765,7 @@ int PortTouchFrame(void)
     int pause;
 
     RunFingerScript();
+    TakeSecondFingers();
     pause = sPausePressed;
 
     if (sTiltFrames && --sTiltFrames == 0)
@@ -1264,7 +1786,9 @@ void PortTouchReset(void)
         {
             SDL_Event up;
 
+            S = &sSurfaces[sFingers[i].surface];
             AsMouse(&up, SDL_EVENT_MOUSE_BUTTON_UP, sFingers[i].x0, sFingers[i].y0);
+            S = &sSurfaces[0];
             PortInputEvent(&up);
         }
     }

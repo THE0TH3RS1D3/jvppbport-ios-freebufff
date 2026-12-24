@@ -179,6 +179,9 @@ void Options_InitStates(void)
     gOptionsData.buttonFlashVisible = 1;
     gOptionsData.buttonFlashTimer = 0;
     gOptionsData.cursorPosition = CURSOR_POS_BGM;
+#ifdef JVPPBPORT
+    PortOptionsOpened();
+#endif
     gOptionsData.buttonConfigType = gMain_saveData.buttonConfigType;
     gOptionsData.selectedBGM = 0;
     gOptionsData.selectedSE = 0;
@@ -256,6 +259,25 @@ void Options_HandleInput(void)
         }
         if (PortConfirmOpen())
             break;
+        // The login window (JVPPBPort/src/retro.c) takes the buttons itself.
+        if (PortRetroLoginOpen())
+        {
+            r4 = PortRetroLoginInput(gMain.newKeys);
+            if (r4 != 0)
+                m4aSongNumStart(r4 == 1 ? SE_MENU_MOVE : r4 == 2 ? SE_MENU_SELECT : SE_MENU_CANCEL);
+            break;
+        }
+        // L/R: the port's pages, wherever the cursor is.
+        if (PortOptionsRows() > 0 && !PortKeyCapturing() && JOY_NEW(L_BUTTON | R_BUTTON))
+        {
+            m4aSongNumStart(SE_MENU_SELECT);
+            PortOptionsSetPage(PortOptionsPage() + (JOY_NEW(L_BUTTON) ? -1 : 1));
+            gOptionsData.cursorPosition = CURSOR_POS_PORT_SCREEN;
+            break;
+        }
+        // (A tap on another page's tab: that page may have fewer rows.)
+        if (gOptionsData.cursorPosition >= CURSOR_POS_PORT_SCREEN + PortOptionsRows() && PortOptionsRows() > 0)
+            gOptionsData.cursorPosition = CURSOR_POS_PORT_SCREEN;
         if (gOptionsData.cursorPosition >= CURSOR_POS_PORT_SCREEN)
         {
             int row = gOptionsData.cursorPosition - CURSOR_POS_PORT_SCREEN;

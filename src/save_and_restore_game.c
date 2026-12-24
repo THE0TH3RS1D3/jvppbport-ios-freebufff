@@ -142,7 +142,8 @@ void SaveGameStateSnapshot(s16 arg0)
     gCurrentPinballGame->savedcutsceneBackdropBarActive = gCurrentPinballGame->pauseCutsceneBackdropBarActive;
     gCurrentPinballGame->savedVCount = gCurrentPinballGame->pauseVCount;
 #ifdef JVPPBPORT
-    gCurrentPinballGame->ballSpeed = PortBallSpeed();  // FAST too (a GBA plays it as SLOW)
+    // The ball speed stays the game's own, FAST too (a GBA plays it as SLOW):
+    // with achievements on, PortBallSpeed may not be what this game uses.
 #else
     gCurrentPinballGame->ballSpeed = gMain_saveData.ballSpeed;
 #endif
@@ -189,7 +190,7 @@ static struct BallState *BallFromGba(struct PinballGame *game, u32 addr)
     return index < ARRAY_COUNT(game->ballStates) ? &game->ballStates[index] : &game->ballStates[0];
 }
 
-static void PinballGameToGba(u8 *gba, const struct PinballGame *game)
+void PortPinballGameToGba(u8 *gba, const struct PinballGame *game)
 {
     const u8 *pc = (const u8 *)game;
     u32 song = 0, i;
@@ -235,7 +236,7 @@ void SaveGameToSram(void)
     {
         u8 gba[GBA_PINBALL_GAME_SIZE];
 
-        PinballGameToGba(gba, gCurrentPinballGame);
+        PortPinballGameToGba(gba, gCurrentPinballGame);
         WriteAndVerifySramFast(gba, (void *)SRAM + 0x544, sizeof(gba));
     }
 #else

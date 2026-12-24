@@ -36,6 +36,7 @@ static uint32_t sFrame[PORT_MENU_MAX_H * PORT_MENU_MAX_W];  // the canvas (see P
 static Uint64 sNextFrameTime;
 static jmp_buf sResetJump;
 static u32 sFrameCount;
+static Uint64 sTimeLast;  // when the last part of the frame ended (TimeMark)
 static int sHiddenWindow;  // a hidden copy drawing the table pictures (gamedata.c)
 
 // Test mode, for checking the port without a person at the keyboard:
@@ -50,6 +51,8 @@ static int sHiddenWindow;  // a hidden copy drawing the table pictures (gamedata
 //                                     4 Kyogre, 5 Groudon, 6 Rayquaza, 7 Spheal)
 //   JVPPBPORT_SAVE=path               use this save file instead of the real one
 //   JVPPBPORT_TEST_EVO=4200            force evolution mode during a game (see testhooks.c)
+//   JVPPBPORT_TIMING=1                log where each frame's time goes (TimeMark)
+//   JVPPBPORT_FRAMEHASH=file          checksums of every picture shown (WriteFrameHash)
 //   JVPPBPORT_FAST=1                  don't wait between frames (runs as fast as it can)
 // Add SDL_VIDEODRIVER=offscreen to run without opening a window.
 static const char *sShots;
@@ -294,7 +297,7 @@ static void PictureRect(int outW, int outH, int w, int h, float *x, float *y, fl
         // touch.c made the picture the size for its scale: whole pixels if
         // one was chosen. (Not in a PC window that only pretends to be a phone.)
 #if defined(__ANDROID__) || defined(JVPPBPORT_IOS)
-        n = n != 0 ? (int)fit : 0;
+        n = n != 0 && PortTouchPanelSize() == 100 && !PortPresetScale(0) ? (int)fit : 0;
 #else
         n = 0;
 #endif
@@ -470,9 +473,9 @@ static void InitWindow(void)
     // scaling by itself, its window sizes in real pixels, as SDL2 did with
     // the per-monitor DPI hint.)
 #ifdef __ANDROID__
-    // Portrait only, the system bars hidden, and Back is a game key (input.c)
-    // instead of closing the app.
-    SDL_SetHint(SDL_HINT_ORIENTATIONS, "Portrait");
+    // The system bars hidden, and Back is a game key (input.c) instead of
+    // closing the app. (The rotation: JVPPBActivity.java.)
+    PortAndroidRotate(PortRotationChoice());
     SDL_SetHint(SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "1");
     // Fingers are handled by touch.c (which makes mouse events where a
     // finger works like the mouse).
@@ -610,6 +613,8 @@ static int FrameListed(const char *list, u32 frame)
     return FALSE;
 }
 
+static const uint32_t *ComposePicture(const uint32_t *canvas, int *width, int *height);
+
 static void SaveScreenshot(void)
 {
     char name[32], path[1100];
@@ -617,16 +622,13 @@ static void SaveScreenshot(void)
     int w = PortCanvasWidth(), h = PortCanvasHeight();
     SDL_Surface *surface;
 
-    if (PortTouchEnabled())  // the whole touch screen
-    {
-        pixels = PortTouchCompose(sFrame, w, h, 0, 0);
-        PortTouchScreenSize(&w, &h);
-    }
+    pixels = ComposePicture(sFrame, &w, &h);
     surface = SDL_CreateSurfaceFrom(w, h, SDL_PIXELFORMAT_ARGB8888, (void *)pixels, w * 4);
 
     snprintf(name, sizeof(name), "shot_%u.bmp", sFrameCount);
     SDL_SaveBMP(surface, PortDataPath(path, sizeof(path), name));
     SDL_DestroySurface(surface);
+    PortSecondShot(sFrameCount);
 }
 
 // EXIT, the SAVE AND QUIT key: closes the program as the
@@ -638,6 +640,7 @@ void PortQuit(void)
 {
     PortConfirmAbort();
     SaveWindowSettings();
+    PortHttpFinish(2000);
 #ifdef __ANDROID__
     if (!sHeadless)
     {
@@ -657,6 +660,22 @@ void PortQuit(void)
     }
 #endif
     PortExit(0);
+}
+
+// The keyboard's letters as text events, for the log-in window
+// (retrologin.c). Not on Android or iOS, where the system's keyboard would
+// cover the window; the window has keys of its own (a hardware keyboard's
+// key events still work).
+void PortTextInput(int on)
+{
+#if !defined(__ANDROID__) && !defined(JVPPBPORT_IOS)
+    if (on)
+        SDL_StartTextInput(sWindow);
+    else
+        SDL_StopTextInput(sWindow);
+#else
+    (void)on;
+#endif
 }
 
 // Alt+Enter or F11: borderless fullscreen on the current screen, and back.
@@ -781,6 +800,7 @@ static void InBackground(void)
     if (playing)
         PortInputPressBack();  // comes back paused
     sNextFrameTime = 0;
+    sTimeLast = 0;
     fprintf(stderr, "JVPPBPort: back\n");
 }
 #elif defined(JVPPBPORT_IOS)
@@ -916,6 +936,8 @@ static void TateToCanvasF(float *x, float *y)
     int ix = (int)floorf(*x), iy = (int)floorf(*y);
 
     PortTateToCanvas(&ix, &iy);
+    if (!PortTouchEnabled())  // (touch.c adds it itself)
+        ix += PortViewRect()->x, iy += PortViewRect()->y;
     *x = (float)ix;
     *y = (float)iy;
 }
@@ -962,6 +984,7 @@ int PortPollEvent(SDL_Event *event)
         {
             PortConfirmAbort();
             SaveWindowSettings();
+            PortHttpFinish(2000);
             exit(0);
         }
         TrackWindow(event);
@@ -1025,38 +1048,177 @@ static int WallpaperShown(void)
 #endif
 }
 
+// The part `r` of a canvas (canvasW x canvasH), everything on it moved by dx,
+// dy, black where the canvas ends. Goes into `out` (or stays where it is, if
+// that's the whole canvas and nothing moved).
+const uint32_t *PortViewCrop(const uint32_t *canvas, int canvasW, int canvasH, const struct PortRect *r, int dx, int dy,
+                             uint32_t *out)
+{
+    int x, y, from = SDL_clamp(dx - r->x, 0, r->w), to = SDL_clamp(canvasW + dx - r->x, from, r->w);
+
+    if (r->x == 0 && r->y == 0 && r->w == canvasW && r->h == canvasH && !dx && !dy)
+        return canvas;
+    for (y = 0; y < r->h; y++)
+    {
+        int cy = r->y + y - dy, on = cy >= 0 && cy < canvasH;
+        uint32_t *row = &out[y * r->w];
+
+        for (x = 0; x < (on ? from : r->w); x++)
+            row[x] = 0xFF000000;
+        if (!on)
+            continue;
+        memcpy(row + from, &canvas[cy * canvasW + r->x + from - dx], (to - from) * 4);
+        for (x = to; x < r->w; x++)
+            row[x] = 0xFF000000;
+    }
+    return out;
+}
+
+// The picture for the window: the part of the canvas it shows (view.c), in
+// the touch screen's layout if there is one. *width and *height come in as the
+// canvas's size and go out as the picture's.
+static const uint32_t *ComposePicture(const uint32_t *canvas, int *width, int *height)
+{
+    static uint32_t view[PORT_CANVAS_HEIGHT * PORT_CANVAS_WIDTH];
+    const struct PortRect *r = PortViewRect();
+    int dx, dy;
+
+    PortTableWobble(&dx, &dy);
+    if (*width * *height <= PORT_CANVAS_WIDTH * PORT_CANVAS_HEIGHT && r->w * r->h <= PORT_CANVAS_WIDTH * PORT_CANVAS_HEIGHT
+        && (!PortTouchEnabled() || r->h < *height))
+    {
+        // (On a touch screen the whole table moves inside its cabinet instead.)
+        canvas = PortViewCrop(canvas, *width, *height, r, dx, dy, view);
+        *width = r->w;
+        *height = r->h;
+        dx = dy = 0;
+    }
+    if (PortTouchEnabled())
+    {
+        canvas = PortTouchCompose(canvas, *width, *height, dx, dy);
+        PortTouchScreenSize(width, height);
+    }
+    return canvas;
+}
+
+// ---- Where the frame's time goes ----
+// [Display] Timing=1 in jvppbport.ini, or JVPPBPORT_TIMING=1; always on in
+// Android test builds (their own app, see the Makefile). Every 600 frames one
+// line in the log: the average milliseconds of each part of a frame, the
+// slowest frame's work, and how many frames took longer than there's time for.
+enum { TIME_GAME, TIME_DRAW, TIME_EXTRAS, TIME_SECOND, TIME_COMPOSE, TIME_SHOW, TIME_WAIT, TIME_COUNT };
+static Uint64 sTimeSum[TIME_COUNT], sTimeFrame, sTimeWorst;
+static int sTimeOn = -1, sTimeFrames, sTimeLate;
+
+int PortTimingOn(void)
+{
+    if (sTimeOn < 0)
+    {
+        sTimeOn = getenv("JVPPBPORT_TIMING") != NULL || PortSettingGetInt("Display", "Timing", 0);
+#ifdef __ANDROID__
+        {
+            const char *dir = SDL_GetAndroidExternalStoragePath();
+
+            if (dir && strstr(dir, "com.jvppbport.test"))
+                sTimeOn = 1;
+        }
+#endif
+    }
+    return sTimeOn && !sHeadless;
+}
+
+// The part `part` of the frame just ended.
+static void TimeMark(int part)
+{
+    Uint64 now;
+
+    if (!PortTimingOn())
+        return;
+    now = SDL_GetPerformanceCounter();
+    if (sTimeLast)
+    {
+        sTimeSum[part] += now - sTimeLast;
+        if (part != TIME_WAIT)
+            sTimeFrame += now - sTimeLast;
+    }
+    sTimeLast = now;
+}
+
+static void TimeFrameDone(void)
+{
+    double ms = 1000.0 / SDL_GetPerformanceFrequency();
+    int i;
+
+    if (!PortTimingOn())
+        return;
+    if (sTimeFrame > sTimeWorst)
+        sTimeWorst = sTimeFrame;
+    sTimeLate += sTimeFrame * ms > 1000 / GBA_FPS;
+    sTimeFrame = 0;
+    if (++sTimeFrames < 600)
+        return;
+    ms /= sTimeFrames;
+    fprintf(stderr, "JVPPBPort: ms a frame (state %d): game %.2f, draw %.2f, extras %.2f, second %.2f, compose %.2f, show %.2f, "
+            "wait %.2f; slowest %.1f, late %d of %d\n", gMain.mainState, sTimeSum[TIME_GAME] * ms, sTimeSum[TIME_DRAW] * ms,
+            sTimeSum[TIME_EXTRAS] * ms, sTimeSum[TIME_SECOND] * ms, sTimeSum[TIME_COMPOSE] * ms, sTimeSum[TIME_SHOW] * ms,
+            sTimeSum[TIME_WAIT] * ms, sTimeWorst * ms * sTimeFrames, sTimeLate, sTimeFrames);
+    PortAndroidSecondTiming();
+    for (i = 0; i < TIME_COUNT; i++)
+        sTimeSum[i] = 0;
+    sTimeWorst = 0;
+    sTimeFrames = sTimeLate = 0;
+}
+
+// Test mode: JVPPBPORT_FRAMEHASH=file writes a line per frame with checksums
+// of the canvas, the window's picture and the second screen's, to show that a
+// change to the drawing code leaves every pixel the same (compare two files).
+static uint64_t PictureHash(const uint32_t *pixels, int w, int h)
+{
+    uint64_t hash = 14695981039346656037ULL;
+    int i;
+
+    for (i = 0; pixels && i < w * h; i++)
+        hash = (hash ^ pixels[i]) * 1099511628211ULL;
+    return hash ^ ((uint64_t)w << 32 | (uint32_t)h);
+}
+
+static void WriteFrameHash(const uint32_t *picture, int w, int h)
+{
+    static FILE *f;
+    static int tried;
+    const uint32_t *second;
+    int w2 = 0, h2 = 0;
+
+    if (!tried++ && getenv("JVPPBPORT_FRAMEHASH"))
+        f = fopen(getenv("JVPPBPORT_FRAMEHASH"), "w");
+    if (!f)
+        return;
+    second = PortSecondPicture(&w2, &h2);
+    fprintf(f, "%u %d %016llx %016llx %016llx\n", (unsigned)sFrameCount, gMain.mainState,
+            (unsigned long long)PictureHash(sFrame, PortCanvasWidth(), PortCanvasHeight()),
+            (unsigned long long)PictureHash(picture, w, h), (unsigned long long)PictureHash(second, w2, h2));
+    fflush(f);
+}
+
 // Shows a finished canvas (width x height) in the window.
 void PortPresent(const uint32_t *canvas, int width, int height)
 {
-    static uint32_t moved[PORT_CANVAS_HEIGHT * PORT_CANVAS_WIDTH];
-    int dx, dy;
-
-    int gx = 0, gy = 0, gw = width, gh = height;  // the game's canvas in the picture
+    int gx, gy, gw, gh;  // the game's canvas in the picture
     int outW, outH;
     float x, y, scale;
 
     if (sHeadless)
         return;
     gPortWindowBarColor = !PortTouchEnabled() && PortWindowBarsFromEdge() ? canvas[height / 2 * width] : 0xFF000000;
-    canvas = PortLcdProcess(canvas, width, height);
-    PortTableWobble(&dx, &dy);
+    PortSecondPresent(canvas, width, height);  // (has the LCD filter's colors done for itself)
+    canvas = PortLcdProcess(canvas, width, height, FALSE, FALSE);
+    TimeMark(TIME_SECOND);
+    canvas = ComposePicture(canvas, &width, &height);
+    TimeMark(TIME_COMPOSE);
+    WriteFrameHash(canvas, width, height);
+    gx = gy = 0, gw = width, gh = height;
     if (PortTouchEnabled())
-    {
-        canvas = PortTouchCompose(canvas, width, height, dx, dy);
         PortTouchCanvasRect(&gx, &gy, &gw, &gh);
-        PortTouchScreenSize(&width, &height);
-    }
-    else if ((dx || dy) && width * height <= PORT_CANVAS_WIDTH * PORT_CANVAS_HEIGHT)
-    {
-        // The table moved by dx, dy, black where it moved away from.
-        int x, y;
-
-        for (y = 0; y < height; y++)
-            for (x = 0; x < width; x++)
-                moved[y * width + x] = x - dx >= 0 && x - dx < width && y - dy >= 0 && y - dy < height
-                                       ? canvas[(y - dy) * width + x - dx] : 0xFF000000;
-        canvas = moved;
-    }
     if (PortTate())
     {
         // The picture turned a quarter (see PortTate).
@@ -1078,6 +1240,8 @@ void PortPresent(const uint32_t *canvas, int width, int height)
     sPicH = height;
     if (!SDL_GetRenderOutputSize(sRenderer, &outW, &outH) || outW <= 0 || outH <= 0)
         outW = width, outH = height;
+    if (!PortTouchEnabled())
+        PortViewArea(PortTate() ? outH : outW, PortTate() ? outW : outH);  // (for the next frame)
     PictureRect(outW, outH, width, height, &x, &y, &scale);
 #if !defined(__ANDROID__) && !defined(JVPPBPORT_IOS)
     // wallpaper.png behind the game, fullscreen or windowed (wallpaper.c):
@@ -1110,6 +1274,20 @@ void PortPresent(const uint32_t *canvas, int width, int height)
     }
     SetView(x, y, scale);
     SDL_RenderPresent(sRenderer);
+}
+
+// How many lines at the top of the part of the canvas shown are beside or
+// under the camera's cutout.
+int PortCutoutLines(void)
+{
+    int gx = 0, gy = 0, gw = 0, gh = 0, top = PortAndroidCutoutTop();
+    float lines;
+
+    if (top <= 0)
+        return 0;
+    PortTouchCanvasRect(&gx, &gy, &gw, &gh);
+    lines = ceilf((top - sViewY) / sViewScale) - gy;
+    return lines > 0 ? lines < 80 ? (int)lines : 80 : 0;
 }
 
 // The window's Windows handle (HWND), for the file picker; NULL elsewhere.
@@ -1198,6 +1376,7 @@ void PortVBlankIntrWait(void)
     // In the background: keep pumping events (not drawing) until the app is back.
     WaitWhileInBackground();
 #endif
+    TimeMark(TIME_GAME);
     // Draw the visible lines. The game's VCount handler changes registers
     // partway down the screen (shop panel, cutscene bars), so it runs at its
     // chosen line, after that line is drawn (it waits for HBlank first).
@@ -1219,10 +1398,15 @@ void PortVBlankIntrWait(void)
     }
 
     PortRenderEnd();
+    TimeMark(TIME_DRAW);
     PortDrawTexts(sFrame);
     PortConfirmFrame();
     PortConfirmDraw(sFrame);
+    PortRetroFrame();
+    PortRetroDraw(sFrame, PortCanvasWidth(), PortCanvasHeight());
+    TimeMark(TIME_EXTRAS);
     PortPresent(sFrame, PortCanvasWidth(), PortCanvasHeight());
+    TimeMark(TIME_SHOW);
 
     sFrameCount++;
     PortTestHooks(sFrameCount);
@@ -1243,8 +1427,11 @@ void PortVBlankIntrWait(void)
         PortExit(0);
 
     HandleEvents();
+    TimeMark(TIME_EXTRAS);
     if (!sFast)
         WaitForNextFrame();
+    TimeMark(TIME_WAIT);
+    TimeFrameDone();
 
     PortAudioFrame();
 
@@ -1261,6 +1448,7 @@ uint32_t PortCurrentFrame(void)
 
 void PortSoftReset(void)
 {
+    PortRetroReset();
     longjmp(sResetJump, 1);
 }
 
@@ -1292,6 +1480,8 @@ int main(int argc, char **argv)
 #else
     PortAudioInit(sFast);
 #endif
+    if (!sHeadless && !sHiddenWindow)
+        PortRetroStart();
     REG_KEYINPUT = KEYS_MASK;
     setjmp(sResetJump);
     AgbMain();

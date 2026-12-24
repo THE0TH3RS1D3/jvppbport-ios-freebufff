@@ -25,15 +25,25 @@
 
 enum { LAYER_BG0, LAYER_BG1, LAYER_BG2, LAYER_BG3, LAYER_OBJ, LAYER_BD };
 
-// One drawn pixel of a layer: a BGR555 color, or transparent.
-struct Pixel
-{
-    u16 color;
-    u8 opaque;
-    u8 priority;
-    u8 semiTransparent;  // sprites only
-    u16 index;           // sprites only: OAM index (lower is in front)
-};
+// How layers are kept, and why: the whole table is drawn 60 times a second,
+// by slow phone and handheld processors too, so the work is done a tile or a
+// line at a time, in plain loops over short arrays that the compiler turns
+// into vector code.
+//
+// A background's line is an array of BGR555 colors with the top bit (OPAQUE)
+// set; 0 is a transparent pixel. A sprite line has the same, and a second
+// array with each pixel's key: priority << 9 | OAM index (the lower key is
+// in front), with KEY_SEMI added if it's semi-transparent.
+#define OPAQUE 0x8000
+#define KEY_SEMI 0x8000
+#define KEY_ORDER 0x7FFF
+#define KEY_PRIORITY(key) (((key) >> 9) & 3)
+_Static_assert(PORT_MAX_SPRITES <= 512, "sprite keys have 9 bits for the index");
+
+// Which priorities (bits 0-3) a sprite line's pixels may have, and if any
+// may be semi-transparent (SEEN_SEMI). 0: no sprites, the arrays hold nothing.
+#define SEEN_SEMI 0x10
+#define MAX_LINE PORT_MENU_MAX_W
 
 static const u8 sObjSize[3][4][2] = {
     {{8, 8}, {16, 16}, {32, 32}, {64, 64}},   // square
@@ -41,73 +51,165 @@ static const u8 sObjSize[3][4][2] = {
     {{8, 16}, {8, 32}, {16, 32}, {32, 64}},   // tall
 };
 
-static inline u16 BgPaletteColor(int index)
+// The palettes as drawn: OPAQUE set, and color 0 of each 16 transparent
+// (RefreshPalette: made again if the game has changed them, looked at before
+// each part of the picture).
+static u16 sPalette[0x200];
+
+static void RefreshPalette(void)
 {
-    return ((u16 *)gPortPltt)[index];
+    static u16 last[0x200];
+    static int made;
+    const u16 *now = (const u16 *)gPortPltt;
+    int i;
+
+    if (made && memcmp(last, now, sizeof(last)) == 0)
+        return;
+    memcpy(last, now, sizeof(last));
+    for (i = 0; i < 0x200; i++)
+        sPalette[i] = i & 15 ? now[i] | OPAQUE : 0;
+    made = TRUE;
 }
 
-static inline u16 ObjPaletteColor(int index)
+static inline u32 Load32(const u8 *p)
 {
-    return ((u16 *)gPortPltt)[0x100 + index];
+    u32 v;
+
+    memcpy(&v, p, 4);
+    return v;
+}
+
+// One line of a 16-color tile (4 bytes) as 8 pixels.
+static inline void TileLine(u32 pixels, const u16 *palette, int flipped, u16 *out)
+{
+    if (pixels == 0)
+    {
+        memset(out, 0, 16);
+        return;
+    }
+    if (flipped)
+    {
+        out[7] = palette[pixels & 15];
+        out[6] = palette[pixels >> 4 & 15];
+        out[5] = palette[pixels >> 8 & 15];
+        out[4] = palette[pixels >> 12 & 15];
+        out[3] = palette[pixels >> 16 & 15];
+        out[2] = palette[pixels >> 20 & 15];
+        out[1] = palette[pixels >> 24 & 15];
+        out[0] = palette[pixels >> 28];
+        return;
+    }
+    out[0] = palette[pixels & 15];
+    out[1] = palette[pixels >> 4 & 15];
+    out[2] = palette[pixels >> 8 & 15];
+    out[3] = palette[pixels >> 12 & 15];
+    out[4] = palette[pixels >> 16 & 15];
+    out[5] = palette[pixels >> 20 & 15];
+    out[6] = palette[pixels >> 24 & 15];
+    out[7] = palette[pixels >> 28];
+}
+
+struct BgInfo
+{
+    const u8 *chars;
+    int charBlock, is8bpp, screenBase, width, height;
+};
+
+static void ReadBgInfo(int bg, struct BgInfo *b)
+{
+    u16 cnt = IO16(REG_OFFSET_BG0CNT + bg * 2);
+    int size = (cnt >> 14) & 3;
+
+    b->charBlock = (cnt >> 2) & 3;
+    b->chars = &gPortVram[b->charBlock * 0x4000];
+    b->is8bpp = (cnt >> 7) & 1;
+    b->screenBase = ((cnt >> 8) & 0x1F) * 0x800;
+    b->width = (size & 1) ? 512 : 256;
+    b->height = (size & 2) ? 512 : 256;
+}
+
+static inline int BgPriority(int bg)
+{
+    return IO16(REG_OFFSET_BG0CNT + bg * 2) & 3;
+}
+
+static inline u16 MapEntry(const struct BgInfo *b, int tileX, int y)
+{
+    int block = (tileX >> 5) + ((y >> 8) * (b->width >> 8));
+    const u16 *map = (const u16 *)&gPortVram[(b->screenBase + block * 0x800) & 0xFFFF];
+
+    return map[((y & 255) >> 3) * 32 + (tileX & 31)];
+}
+
+// One line of a tiled background: `count` pixels from map position (hofs,
+// line + vofs), all of `out` written.
+static void RenderTextBg(int bg, int line, int hofs, int vofs, int count, u16 *out)
+{
+    struct BgInfo b;
+    u16 tiles[PORT_TABLE_WIDTH + 16];
+    int y, tileX, first, n, i;
+
+    ReadBgInfo(bg, &b);
+    y = (line + vofs) & (b.height - 1);
+    hofs &= b.width - 1;
+    tileX = hofs >> 3;
+    first = hofs & 7;
+    for (n = 0; n < first + count; n += 8, tileX++)
+    {
+        u16 entry = MapEntry(&b, tileX & ((b.width >> 3) - 1), y);
+        int tile = entry & 0x3FF, py = entry & 0x800 ? 7 - (y & 7) : y & 7;
+
+        if (b.is8bpp)
+        {
+            for (i = 0; i < 8; i++)
+            {
+                int color = b.chars[(tile * 64 + py * 8 + (entry & 0x400 ? 7 - i : i)) & 0xFFFF];
+
+                tiles[n + i] = color ? ((const u16 *)gPortPltt)[color] | OPAQUE : 0;
+            }
+            continue;
+        }
+        TileLine(Load32(&b.chars[(tile * 32 + py * 4) & 0xFFFF]), &sPalette[(entry >> 12) * 16], entry & 0x400, &tiles[n]);
+    }
+    memcpy(out, tiles + first, count * sizeof(*out));
 }
 
 // Main boards: board tiles come from staticview.c (PortStreamedTile), which
 // has all 56 rows, not just the 22 in VRAM.
 #define STREAMED_SLOTS 22
 
-// Draws `count` pixels of one line of a tiled background, starting at map
-// position (hofs, line + vofs). `streamed`: take char-block-2 board tiles from
-// all of the board's rows instead of VRAM (see PortStreamedTile).
-static void RenderTextBg(int bg, int line, int hofs, int vofs, int count, int streamed, struct Pixel *out)
+// A main board's whole background layer from map position (0, 0), tile by
+// tile: char-block-2 board tiles from all of the board's rows instead of VRAM.
+static void RenderBoardBg(int bg, u16 out[PORT_TABLE_HEIGHT][PORT_TABLE_WIDTH])
 {
-    u16 cnt = IO16(REG_OFFSET_BG0CNT + bg * 2);
-    int priority = cnt & 3;
-    int charBlock = (cnt >> 2) & 3;
-    const u8 *chars = &gPortVram[charBlock * 0x4000];
-    int is8bpp = (cnt >> 7) & 1;
-    int screenBase = ((cnt >> 8) & 0x1F) * 0x800;
-    int size = (cnt >> 14) & 3;
-    int width = (size & 1) ? 512 : 256;
-    int height = (size & 2) ? 512 : 256;
-    int y = (line + vofs) & (height - 1);
-    int x;
+    struct BgInfo b;
+    int tx, ty, py;
 
-    streamed = streamed && charBlock == 2 && !is8bpp;
-    for (x = 0; x < count; x++)
+    ReadBgInfo(bg, &b);
+    if (b.is8bpp)
     {
-        int bx = (x + hofs) & (width - 1);
-        int block = (bx >> 8) + ((y >> 8) * (width >> 8));
-        const u16 *map = (const u16 *)&gPortVram[(screenBase + block * 0x800) & 0xFFFF];
-        u16 entry = map[((y & 255) >> 3) * 32 + ((bx & 255) >> 3)];
-        int tile = entry & 0x3FF;
-        int px = bx & 7, py = y & 7;
-        int colorIndex;
+        for (ty = 0; ty < PORT_TABLE_HEIGHT; ty++)
+            RenderTextBg(bg, ty, 0, 0, PORT_TABLE_WIDTH, out[ty]);
+        return;
+    }
+    for (ty = 0; ty < PORT_TABLE_HEIGHT / 8; ty++)
+    {
+        int y = (ty * 8) & (b.height - 1);
 
-        if (entry & 0x400)
-            px = 7 - px;
-        if (entry & 0x800)
-            py = 7 - py;
+        for (tx = 0; tx < PORT_TABLE_WIDTH / 8; tx++)
+        {
+            u16 entry = MapEntry(&b, tx, y);
+            int tile = entry & 0x3FF;
+            const u8 *board = b.charBlock == 2 && tile < STREAMED_SLOTS * 32 ? PortStreamedTile(tile, y >> 3) : NULL;
 
-        if (is8bpp)
-        {
-            u32 addr = tile * 64 + py * 8 + px;
-            colorIndex = chars[addr & 0xFFFF] ;
-            if (colorIndex == 0)
-                continue;
+            for (py = 0; py < 8; py++)
+            {
+                int line = entry & 0x800 ? 7 - py : py;
+
+                TileLine(Load32(board ? board + line * 4 : &b.chars[(tile * 32 + line * 4) & 0xFFFF]),
+                         &sPalette[(entry >> 12) * 16], entry & 0x400, &out[ty * 8 + py][tx * 8]);
+            }
         }
-        else
-        {
-            const u8 *board = streamed && tile < STREAMED_SLOTS * 32 ? PortStreamedTile(tile, y >> 3) : NULL;
-            u32 addr = tile * 32 + py * 4 + (px >> 1);
-            u8 pair = board ? board[py * 4 + (px >> 1)] : chars[addr & 0xFFFF];
-            colorIndex = (px & 1) ? (pair >> 4) : (pair & 0xF);
-            if (colorIndex == 0)
-                continue;
-            colorIndex += (entry >> 12) * 16;
-        }
-        out[x].color = BgPaletteColor(colorIndex);
-        out[x].opaque = TRUE;
-        out[x].priority = priority;
     }
 }
 
@@ -115,6 +217,19 @@ static void RenderTextBg(int bg, int line, int hofs, int vofs, int count, int st
 // the game's full list (gPortSprites), one entry per OAM index.
 static struct PortSprite sSprites[PORT_MAX_SPRITES];
 static int sSpriteCount;
+
+// The sprites of it that show somewhere, worked out once a frame.
+static struct DrawnSprite
+{
+    int index, kind;
+    int x, y, w, h, boundsW, boundsH;  // the place its attributes say
+    int affine, semi, is8bpp, flipX, flipY, tile;
+    u16 key;
+    s16 pa, pb, pc, pd;
+    const u16 *palette;                // 16 colors (or 256), OPAQUE set
+} sDrawn[PORT_MAX_SPRITES];
+static int sDrawnCount;
+static u16 sOwnPalettes[PORT_MAX_SPRITES][16];
 
 static void LoadHardwareSprites(void)
 {
@@ -130,185 +245,222 @@ static void LoadHardwareSprites(void)
     sSpriteCount = 128;
 }
 
-// Draws line `line` of the sprites of one kind into `out` (`width` pixels).
-// PORT_SPRITE_SCREEN: GBA screen line, positions from the OAM bits like the
-// GBA. PORT_SPRITE_TABLE: table row, positions from the sprite's x/y.
-static int sOnlySprite = -1;  // >= 0: RenderSprites draws only this OAM index
+// Goes through sSprites for this frame (after any changes to it).
+static void PrepareSprites(void)
+{
+    int i, k;
+
+    sDrawnCount = 0;
+    for (i = 0; i < sSpriteCount; i++)
+    {
+        const struct PortSprite *sprite = &sSprites[i];
+        struct DrawnSprite *d = &sDrawn[sDrawnCount];
+        u16 attr0 = sprite->attr[0], attr1 = sprite->attr[1], attr2 = sprite->attr[2];
+        int doubleSize = (attr0 >> 9) & 1, mode = (attr0 >> 10) & 3, shape = (attr0 >> 14) & 3, size = (attr1 >> 14) & 3;
+
+        d->affine = (attr0 >> 8) & 1;
+        if (sprite->kind == PORT_SPRITE_HIDDEN || (!d->affine && doubleSize))
+            continue;  // hidden
+        if (shape == 3 || mode == 2 || mode == 3)
+            continue;  // invalid shape / object window (unused)
+        d->index = i;
+        d->kind = sprite->kind;
+        d->w = sObjSize[shape][size][0];
+        d->h = sObjSize[shape][size][1];
+        d->boundsW = d->w << (d->affine && doubleSize);
+        d->boundsH = d->h << (d->affine && doubleSize);
+        d->semi = mode == 1;
+        d->is8bpp = (attr0 >> 13) & 1;
+        d->flipX = !d->affine && (attr1 & 0x1000);
+        d->flipY = !d->affine && (attr1 & 0x2000);
+        d->tile = attr2 & 0x3FF;
+        d->key = ((attr2 >> 10) & 3) << 9 | i | (d->semi ? KEY_SEMI : 0);
+        if (sprite->kind == PORT_SPRITE_TABLE)
+        {
+            d->x = sprite->x;
+            d->y = sprite->y;
+        }
+        else
+        {
+            d->y = attr0 & 0xFF;
+            if (d->y + d->boundsH > 256)
+                d->y -= 256;  // wraps from the bottom of the 256-line space
+            d->x = attr1 & 0x1FF;
+            if (d->x >= 256)
+                d->x -= 512;
+        }
+        if (d->affine)
+        {
+            int m = (attr1 >> 9) & 0x1F;
+            d->pa = sSprites[m * 4].attr[3];
+            d->pb = sSprites[m * 4 + 1].attr[3];
+            d->pc = sSprites[m * 4 + 2].attr[3];
+            d->pd = sSprites[m * 4 + 3].attr[3];
+        }
+        d->palette = NULL;
+        if (sprite->ownPalette)
+        {
+            for (k = 0; k < 16; k++)
+                sOwnPalettes[i][k] = gPortSpritePalettes[i][k] | OPAQUE;
+            d->palette = sOwnPalettes[i];
+        }
+        sDrawnCount++;
+    }
+}
+
+static int sOnlySprite = -1;  // >= 0: sprites other than this OAM index aren't drawn
 
 // Screen sprites drawn across the whole table (PortRenderScanline): out[0]
 // is screen x -sScreenLeft, and only sprites that show at least partly on the
 // GBA's own 240 columns are drawn (the game parks some just off its edges).
 static int sScreenLeft, sScreenWide;
 
-static void RenderSprites(int kind, int line, int width, struct Pixel *out, int opaqueOnly)
+// One line (`row` lines down from its top) of a sprite at column x0 of a
+// sprite line of `width` pixels, where it's in front of what's there.
+static void SpriteLine(const struct DrawnSprite *d, int row, int x0, int width, u16 *colors, u16 *keys)
 {
     int oneDimensional = (IO16(REG_OFFSET_DISPCNT) & DISPCNT_OBJ_1D_MAP) != 0;
-    int i;
+    int from = x0 < 0 ? -x0 : 0, to = x0 + d->boundsW > width ? width - x0 : d->boundsW;
+    int tileStep = d->is8bpp ? 2 : 1, rowStep = oneDimensional ? (d->w >> 3) * tileStep : 32;
+    const u8 *tiles = &gPortVram[0x10000];
+    const u16 *palette = d->palette;
+    u16 key = d->key;
+    int x;
 
-    // Lower OAM index wins ties, so draw from the back and let later (lower
-    // index) sprites overwrite when their priority is equal or better.
-    for (i = sSpriteCount - 1; i >= 0; i--)
+    if (from >= to)
+        return;
+    if (!palette)
+        palette = &sPalette[0x100 + (d->is8bpp ? 0 : (sSprites[d->index].attr[2] >> 12) * 16)];
+    if (!d->affine && !d->is8bpp)
     {
-        const struct PortSprite *sprite = &sSprites[i];
-        u16 attr0 = sprite->attr[0], attr1 = sprite->attr[1], attr2 = sprite->attr[2];
-        int affine = (attr0 >> 8) & 1;
-        int doubleSize = (attr0 >> 9) & 1;
-        int mode = (attr0 >> 10) & 3;
-        int is8bpp = (attr0 >> 13) & 1;
-        int shape = (attr0 >> 14) & 3;
-        int sizeIndex = (attr1 >> 14) & 3;
-        int w, h, boundsW, boundsH, sy, sx, x;
-        int tile = attr2 & 0x3FF, priority = (attr2 >> 10) & 3, pal = attr2 >> 12;
-        s16 pa = 0x100, pb = 0, pc = 0, pd = 0x100;
+        // The usual kind, 8 pixels at a time.
+        int ty = d->flipY ? d->h - 1 - row : row, column, i;
 
-        if (sprite->kind != kind || (sOnlySprite >= 0 && i != sOnlySprite))
-            continue;
-        if (!affine && doubleSize)
-            continue;  // hidden
-        if (shape == 3 || mode == 2 || mode == 3)
-            continue;  // invalid shape / object window (unused)
-        if (opaqueOnly && mode == 1)
-            continue;
-
-        w = sObjSize[shape][sizeIndex][0];
-        h = sObjSize[shape][sizeIndex][1];
-        boundsW = w << (affine && doubleSize);
-        boundsH = h << (affine && doubleSize);
-
-        if (kind == PORT_SPRITE_TABLE)
+        for (column = from >> 3; column * 8 < to; column++)
         {
-            sy = sprite->y;
-            sx = sprite->x;
+            int tile = d->tile + (ty >> 3) * rowStep + (d->flipX ? (d->w >> 3) - 1 - column : column);
+            u32 pixels = Load32(&tiles[(tile & 0x3FF) * 32 + (ty & 7) * 4]);
+            u16 line[8];
+
+            if (pixels == 0)
+                continue;
+            if (d->palette)
+            {
+                // (Its color 0 isn't marked transparent.)
+                for (i = 0; i < 8; i++)
+                {
+                    int color = pixels >> (4 * i) & 15;
+
+                    line[d->flipX ? 7 - i : i] = color ? palette[color] : 0;
+                }
+            }
+            else
+                TileLine(pixels, palette, d->flipX, line);
+            for (i = column * 8 < from ? from - column * 8 : 0; i < 8 && column * 8 + i < to; i++)
+            {
+                int at = x0 + column * 8 + i;
+
+                if (line[i] && (key & KEY_ORDER) < (keys[at] & KEY_ORDER))
+                {
+                    colors[at] = line[i];
+                    keys[at] = key;
+                }
+            }
         }
+        return;
+    }
+    for (x = from; x < to; x++)
+    {
+        int tx = x, ty = row, color, at = x0 + x;
+        const u8 *tile;
+
+        if ((key & KEY_ORDER) >= (keys[at] & KEY_ORDER))
+            continue;
+        if (d->affine)
+        {
+            // Rotate/scale about the sprite's center.
+            int cx = x - d->boundsW / 2, cy = row - d->boundsH / 2;
+            tx = ((d->pa * cx + d->pb * cy) >> 8) + d->w / 2;
+            ty = ((d->pc * cx + d->pd * cy) >> 8) + d->h / 2;
+            if (tx < 0 || tx >= d->w || ty < 0 || ty >= d->h)
+                continue;
+        }
+        if (d->flipX)
+            tx = d->w - 1 - tx;
+        if (d->flipY)
+            ty = d->h - 1 - ty;
+        tile = &tiles[((d->tile + (ty >> 3) * rowStep + (tx >> 3) * tileStep) & 0x3FF) * 32];
+        if (d->is8bpp)
+            color = tile[(ty & 7) * 8 + (tx & 7)];
         else
-        {
-            sy = attr0 & 0xFF;
-            if (sy + boundsH > 256)
-                sy -= 256;  // wraps from the bottom of the 256-line space
-            sx = attr1 & 0x1FF;
-            if (sx >= 256)
-                sx -= 512;
-            if (sScreenWide)
-            {
-                if (sx + boundsW <= 0 || sx >= PORT_SCREEN_WIDTH)
-                    continue;
-                sx += sScreenLeft;
-            }
-        }
-        if (line < sy || line >= sy + boundsH)
+            color = tile[(ty & 7) * 4 + ((tx & 7) >> 1)] >> (tx & 1 ? 4 : 0) & 15;
+        if (color == 0)
             continue;
-
-        if (affine)
-        {
-            int m = (attr1 >> 9) & 0x1F;
-            pa = sSprites[m * 4].attr[3];
-            pb = sSprites[m * 4 + 1].attr[3];
-            pc = sSprites[m * 4 + 2].attr[3];
-            pd = sSprites[m * 4 + 3].attr[3];
-        }
-
-        for (x = 0; x < boundsW; x++)
-        {
-            int screenX = sx + x;
-            int tx, ty, colorIndex;
-            const u8 *tileData;
-            int tileOffset;
-
-            if (screenX < 0 || screenX >= width)
-                continue;
-
-            if (affine)
-            {
-                // Rotate/scale about the sprite's center.
-                int cx = x - boundsW / 2, cy = (line - sy) - boundsH / 2;
-                tx = ((pa * cx + pb * cy) >> 8) + w / 2;
-                ty = ((pc * cx + pd * cy) >> 8) + h / 2;
-                if (tx < 0 || tx >= w || ty < 0 || ty >= h)
-                    continue;
-            }
-            else
-            {
-                tx = x;
-                ty = line - sy;
-                if (attr1 & 0x1000)
-                    tx = w - 1 - tx;
-                if (attr1 & 0x2000)
-                    ty = h - 1 - ty;
-            }
-
-            if (oneDimensional)
-                tileOffset = (ty >> 3) * (w >> 3) * (is8bpp ? 2 : 1);
-            else
-                tileOffset = (ty >> 3) * 32;
-            tileOffset += (tx >> 3) * (is8bpp ? 2 : 1);
-            tileData = &gPortVram[0x10000 + (((tile + tileOffset) & 0x3FF) * 32)];
-
-            if (is8bpp)
-            {
-                colorIndex = tileData[(ty & 7) * 8 + (tx & 7)];
-                if (colorIndex == 0)
-                    continue;
-            }
-            else
-            {
-                u8 pair = tileData[(ty & 7) * 4 + ((tx & 7) >> 1)];
-                colorIndex = (tx & 1) ? (pair >> 4) : (pair & 0xF);
-                if (colorIndex == 0)
-                    continue;
-                colorIndex += pal * 16;
-            }
-
-            if (out[screenX].opaque && out[screenX].priority < priority)
-                continue;
-            out[screenX].color = sprite->ownPalette ? gPortSpritePalettes[i][colorIndex & 15] : ObjPaletteColor(colorIndex);
-            out[screenX].opaque = TRUE;
-            out[screenX].priority = priority;
-            out[screenX].semiTransparent = (mode == 1);
-            out[screenX].index = i;
-        }
+        // (256-color sprites use colors 16, 32... too, which sPalette says are transparent.)
+        colors[at] = d->palette ? palette[color & 15]
+                   : d->is8bpp ? ((const u16 *)gPortPltt)[0x100 + color] | OPAQUE : palette[color];
+        keys[at] = key;
     }
 }
 
-static inline u16 Blend(u16 a, u16 b, int eva, int evb)
+// Draws line `line` of the GBA screen's sprites (kind SCREEN or PAUSE) into
+// `colors` and `keys` (`width` pixels), positions from the OAM bits like the
+// GBA. Returns the line's SEEN_ bits.
+static int RenderSprites(int kind, int line, int width, u16 *colors, u16 *keys, int opaqueOnly)
 {
-    int r = ((a & 31) * eva + (b & 31) * evb) >> 4;
-    int g = (((a >> 5) & 31) * eva + ((b >> 5) & 31) * evb) >> 4;
-    int bl = (((a >> 10) & 31) * eva + ((b >> 10) & 31) * evb) >> 4;
+    int i, seen = 0;
 
-    if (r > 31) r = 31;
-    if (g > 31) g = 31;
-    if (bl > 31) bl = 31;
-    return r | (g << 5) | (bl << 10);
+    for (i = 0; i < sDrawnCount; i++)
+    {
+        const struct DrawnSprite *d = &sDrawn[i];
+        int x = d->x;
+
+        if (line < d->y || line >= d->y + d->boundsH || d->kind != kind)
+            continue;
+        if ((sOnlySprite >= 0 && d->index != sOnlySprite) || (opaqueOnly && d->semi))
+            continue;
+        if (sScreenWide)
+        {
+            if (x + d->boundsW <= 0 || x >= PORT_SCREEN_WIDTH)
+                continue;
+            x += sScreenLeft;
+        }
+        if (!seen)
+        {
+            memset(colors, 0, width * sizeof(*colors));
+            memset(keys, 0xFF, width * sizeof(*keys));
+        }
+        seen |= 1 << KEY_PRIORITY(d->key) | (d->semi ? SEEN_SEMI : 0);
+        SpriteLine(d, line - d->y, x, width, colors, keys);
+    }
+    return seen;
 }
 
-static inline u16 Brighten(u16 c, int evy)
+// A main board's sprites, all lines at once (positions: the sprites' x, y).
+static u16 sTableColors[PORT_TABLE_HEIGHT][PORT_TABLE_WIDTH], sTableKeys[PORT_TABLE_HEIGHT][PORT_TABLE_WIDTH];
+static u8 sTableSeen[PORT_TABLE_HEIGHT];  // SEEN_ bits; a line's arrays hold something only where it isn't 0
+
+static void RenderTableSprites(void)
 {
-    int r = c & 31, g = (c >> 5) & 31, b = (c >> 10) & 31;
+    int i, y;
 
-    r += ((31 - r) * evy) >> 4;
-    g += ((31 - g) * evy) >> 4;
-    b += ((31 - b) * evy) >> 4;
-    return r | (g << 5) | (b << 10);
-}
+    for (i = 0; i < sDrawnCount; i++)
+    {
+        const struct DrawnSprite *d = &sDrawn[i];
 
-static inline u16 Darken(u16 c, int evy)
-{
-    int r = c & 31, g = (c >> 5) & 31, b = (c >> 10) & 31;
-
-    r -= (r * evy) >> 4;
-    g -= (g * evy) >> 4;
-    b -= (b * evy) >> 4;
-    return r | (g << 5) | (b << 10);
-}
-
-static inline u32 ToArgb(u16 c)
-{
-    u32 r = c & 31, g = (c >> 5) & 31, b = (c >> 10) & 31;
-
-    r = (r << 3) | (r >> 2);
-    g = (g << 3) | (g >> 2);
-    b = (b << 3) | (b >> 2);
-    return 0xFF000000 | (r << 16) | (g << 8) | b;
+        if (d->kind != PORT_SPRITE_TABLE || d->x >= PORT_TABLE_WIDTH || d->x + d->boundsW <= 0)
+            continue;
+        for (y = max(0, d->y); y < PORT_TABLE_HEIGHT && y < d->y + d->boundsH; y++)
+        {
+            if (!sTableSeen[y])
+            {
+                memset(sTableColors[y], 0, sizeof(sTableColors[y]));
+                memset(sTableKeys[y], 0xFF, sizeof(sTableKeys[y]));
+            }
+            sTableSeen[y] |= 1 << KEY_PRIORITY(d->key) | (d->semi ? SEEN_SEMI : 0);
+            SpriteLine(d, y - d->y, d->x, PORT_TABLE_WIDTH, sTableColors[y], sTableKeys[y]);
+        }
+    }
 }
 
 // The registers that decide how layers are combined.
@@ -329,71 +481,232 @@ static void ReadBlendRegs(struct BlendRegs *r)
     r->eva = bldalpha & 0x1F;
     r->evb = (bldalpha >> 8) & 0x1F;
     r->evy = IO16(REG_OFFSET_BLDY) & 0x1F;
-    r->backdrop = BgPaletteColor(0);
+    r->backdrop = ((const u16 *)gPortPltt)[0];
     if (r->eva > 16) r->eva = 16;
     if (r->evb > 16) r->evb = 16;
     if (r->evy > 16) r->evy = 16;
 }
 
-// Combines one pixel of each layer (BG0-BG3, sprites) into the final color.
-static u32 Composite(const struct Pixel *px[5], const struct BlendRegs *r)
+// The layers of one line to combine. NULL (or seen 0): nothing there.
+struct Layers
 {
-    static const int order[5] = {LAYER_OBJ, LAYER_BG0, LAYER_BG1, LAYER_BG2, LAYER_BG3};
-    int top = LAYER_BD, second = LAYER_BD;
-    u16 topColor = r->backdrop, secondColor = r->backdrop;
-    u16 color;
-    int p, k;
+    const u16 *bg[4];
+    u8 priority[4];
+    const u16 *obj, *objKeys;
+    int seen;  // SEEN_ bits of the sprites
+};
 
-    // Find the two front-most layers: lower priority number is in front;
-    // sprites beat backgrounds of equal priority; BG0 beats BG1 and so on.
-    for (p = 0; p < 4 && second == LAYER_BD; p++)
-    {
-        for (k = 0; k < 5; k++)
-        {
-            const struct Pixel *pix = px[order[k]];
-            if (!pix->opaque || pix->priority != p)
-                continue;
-            if (top == LAYER_BD)
-            {
-                top = order[k];
-                topColor = pix->color;
-            }
-            else
-            {
-                second = order[k];
-                secondColor = pix->color;
-                break;
-            }
-        }
-    }
+// Combining a line works from the back to the front: each layer's opaque
+// pixels go on top of what's there, and what they cover becomes `second`,
+// the layer a blend mixes with. top and second are colors; topId and
+// secondId have the bit of their layer (1 << LAYER_...), as in BLDCNT, with
+// ID_SEMI for a semi-transparent sprite.
+#define ID_SEMI 0x40
 
-    color = topColor;
-    if (top == LAYER_OBJ && px[LAYER_OBJ]->semiTransparent
-        && (r->bldcnt & (0x100 << second)))
+// (These loops pick with masks, not with ?: on the stored value: clang's ARM
+// code stays one pixel at a time otherwise.)
+
+// Only what's on top (when nothing on the line can blend or fade).
+static void OverBg(const u16 *restrict bg, int n, u16 *restrict top)
+{
+    int x;
+
+    for (x = 0; x < n; x++)
     {
-        color = Blend(topColor, secondColor, r->eva, r->evb);
+        u16 on = bg[x] & OPAQUE ? 0xFFFF : 0;
+
+        top[x] = (bg[x] & on) | (top[x] & ~on);
     }
-    else if (r->bldcnt & (1 << top))
-    {
-        if (r->effect == 1 && (r->bldcnt & (0x100 << second)))
-            color = Blend(topColor, secondColor, r->eva, r->evb);
-        else if (r->effect == 2)
-            color = Brighten(topColor, r->evy);
-        else if (r->effect == 3)
-            color = Darken(topColor, r->evy);
-    }
-    return ToArgb(color);
 }
 
-static const struct Pixel sClear;
+static void OverObj(const u16 *restrict obj, const u16 *restrict keys, int priority, int n, u16 *restrict top)
+{
+    int x;
+
+    for (x = 0; x < n; x++)
+    {
+        u16 on = (keys[x] & (KEY_ORDER & ~0x1FF)) == priority << 9 ? 0xFFFF : 0;
+
+        top[x] = (obj[x] & on) | (top[x] & ~on);
+    }
+}
+
+static void OverBgIds(const u16 *restrict bg, u16 id, int n, u16 *restrict top, u16 *restrict topId,
+                      u16 *restrict second, u16 *restrict secondId)
+{
+    int x;
+
+    for (x = 0; x < n; x++)
+    {
+        u16 on = bg[x] & OPAQUE ? 0xFFFF : 0;
+
+        second[x] = (top[x] & on) | (second[x] & ~on);
+        secondId[x] = (topId[x] & on) | (secondId[x] & ~on);
+        top[x] = (bg[x] & on) | (top[x] & ~on);
+        topId[x] = (id & on) | (topId[x] & ~on);
+    }
+}
+
+static void OverObjIds(const u16 *restrict obj, const u16 *restrict keys, int priority, int n, u16 *restrict top,
+                       u16 *restrict topId, u16 *restrict second, u16 *restrict secondId)
+{
+    int x;
+
+    for (x = 0; x < n; x++)
+    {
+        u16 on = (keys[x] & (KEY_ORDER & ~0x1FF)) == priority << 9 ? 0xFFFF : 0;
+        u16 id = 1 << LAYER_OBJ | (keys[x] & KEY_SEMI ? ID_SEMI : 0);
+
+        second[x] = (top[x] & on) | (second[x] & ~on);
+        secondId[x] = (topId[x] & on) | (secondId[x] & ~on);
+        top[x] = (obj[x] & on) | (top[x] & ~on);
+        topId[x] = (id & on) | (topId[x] & ~on);
+    }
+}
+
+// top mixed with second where both are blend targets (or top is a
+// semi-transparent sprite); those pixels' topId becomes 0: no fade for them.
+static void BlendLine(const struct BlendRegs *r, int n, u16 *restrict top, u16 *restrict topId,
+                      const u16 *restrict second, const u16 *restrict secondId)
+{
+    u16 first = ID_SEMI | (r->effect == 1 ? r->bldcnt & 0x3F : 0), under = (r->bldcnt >> 8) & 0x3F;
+    u16 eva = r->eva, evb = r->evb;
+    int x;
+
+    for (x = 0; x < n; x++)
+    {
+        u16 a = top[x], b = second[x];
+        u16 on = (topId[x] & first ? 0xFFFF : 0) & (secondId[x] & under ? 0xFFFF : 0);
+        u16 red = (u16)((a & 31) * eva + (b & 31) * evb) >> 4;
+        u16 green = (u16)((a >> 5 & 31) * eva + (b >> 5 & 31) * evb) >> 4;
+        u16 blue = (u16)((a >> 10 & 31) * eva + (b >> 10 & 31) * evb) >> 4;
+
+        red = red > 31 ? 31 : red;
+        green = green > 31 ? 31 : green;
+        blue = blue > 31 ? 31 : blue;
+        top[x] = ((red | green << 5 | blue << 10) & on) | (a & ~on);
+        topId[x] &= ~on;
+    }
+}
+
+// Whole-screen fades to white (effect 2) or black (3).
+static void FadeLine(const struct BlendRegs *r, int n, u16 *restrict top, const u16 *restrict topId)
+{
+    u16 first = r->bldcnt & 0x3F, evy = r->evy;
+    int x;
+
+    if (r->effect == 2)
+        for (x = 0; x < n; x++)
+        {
+            u16 c = top[x], on = topId[x] & first ? 0xFFFF : 0;
+            u16 red = c & 31, green = c >> 5 & 31, blue = c >> 10 & 31;
+
+            red += (u16)((31 - red) * evy) >> 4;
+            green += (u16)((31 - green) * evy) >> 4;
+            blue += (u16)((31 - blue) * evy) >> 4;
+            top[x] = ((red | green << 5 | blue << 10) & on) | (c & ~on);
+        }
+    else
+        for (x = 0; x < n; x++)
+        {
+            u16 c = top[x], on = topId[x] & first ? 0xFFFF : 0;
+            u16 red = c & 31, green = c >> 5 & 31, blue = c >> 10 & 31;
+
+            red -= (u16)(red * evy) >> 4;
+            green -= (u16)(green * evy) >> 4;
+            blue -= (u16)(blue * evy) >> 4;
+            top[x] = ((red | green << 5 | blue << 10) & on) | (c & ~on);
+        }
+}
+
+static void LineToArgb(const u16 *restrict in, int n, uint32_t *restrict out)
+{
+    int x;
+
+    for (x = 0; x < n; x++)
+    {
+        u32 c = in[x];
+        u32 rgb = (c & 31) << 19 | (c >> 5 & 31) << 11 | (c >> 10 & 31) << 3;
+
+        out[x] = 0xFF000000 | rgb | (rgb >> 5 & 0x070707);
+    }
+}
+
+// Combines `n` pixels of the layers into the final colors, as the GBA does:
+// a lower priority number is in front; sprites beat backgrounds of equal
+// priority; BG0 beats BG1 and so on.
+static void Composite(const struct Layers *l, const struct BlendRegs *r, int n, uint32_t *out)
+{
+    u16 top[MAX_LINE], topId[MAX_LINE], second[MAX_LINE], secondId[MAX_LINE];
+    int blends = (l->seen & SEEN_SEMI) || (r->effect == 1 && (r->bldcnt & 0x3F));
+    int fades = r->effect >= 2 && r->evy && (r->bldcnt & 0x3F);
+    int p, bg, x;
+
+    for (x = 0; x < n; x++)
+        top[x] = r->backdrop;
+    if (blends || fades)
+        for (x = 0; x < n; x++)
+        {
+            topId[x] = secondId[x] = 1 << LAYER_BD;
+            second[x] = r->backdrop;
+        }
+    for (p = 3; p >= 0; p--)
+    {
+        for (bg = 3; bg >= 0; bg--)
+        {
+            if (!l->bg[bg] || l->priority[bg] != p)
+                continue;
+            if (blends || fades)
+                OverBgIds(l->bg[bg], 1 << bg, n, top, topId, second, secondId);
+            else
+                OverBg(l->bg[bg], n, top);
+        }
+        if (!(l->seen & (1 << p)))
+            continue;
+        if (blends || fades)
+            OverObjIds(l->obj, l->objKeys, p, n, top, topId, second, secondId);
+        else
+            OverObj(l->obj, l->objKeys, p, n, top);
+    }
+    if (blends)
+        BlendLine(r, n, top, topId, second, secondId);
+    if (fades)
+        FadeLine(r, n, top, topId);
+    LineToArgb(top, n, out);
+}
+
+// The GBA screen's backgrounds (those of `mask` that are on) on one line, for
+// Composite.
+static void ScreenBgs(int line, const struct BlendRegs *regs, int mask, int count, u16 (*out)[PORT_SCREEN_WIDTH],
+                      struct Layers *l)
+{
+    int bg;
+
+    for (bg = 0; bg < 4; bg++)
+    {
+        l->bg[bg] = NULL;
+        if (!(mask & (1 << bg)) || !(regs->dispcnt & (DISPCNT_BG0_ON << bg)))
+            continue;
+        RenderTextBg(bg, line, IO16(REG_OFFSET_BG0HOFS + bg * 4) & 0x1FF, IO16(REG_OFFSET_BG0VOFS + bg * 4) & 0x1FF,
+                     count, out[bg]);
+        l->bg[bg] = out[bg];
+        l->priority[bg] = BgPriority(bg);
+    }
+}
+
+// Some background of `l` has a pixel at x.
+static inline int AnyBg(const struct Layers *l, int x)
+{
+    return (l->bg[0] && l->bg[0][x]) || (l->bg[1] && l->bg[1][x]) || (l->bg[2] && l->bg[2][x]) || (l->bg[3] && l->bg[3][x]);
+}
 
 // Draws one line of the GBA screen (all layers, current registers).
 static void RenderGbaLine(int line, uint32_t *out)
 {
-    static struct Pixel layers[5][PORT_SCREEN_WIDTH];
+    static u16 bgs[4][PORT_SCREEN_WIDTH], obj[PORT_SCREEN_WIDTH], keys[PORT_SCREEN_WIDTH];
     struct BlendRegs regs;
-    const struct Pixel *px[5];
-    int bg, x;
+    struct Layers l = {0};
+    int x;
 
     ReadBlendRegs(&regs);
     if (regs.dispcnt & DISPCNT_FORCED_BLANK)
@@ -402,23 +715,14 @@ static void RenderGbaLine(int line, uint32_t *out)
             out[x] = 0xFFFFFFFF;
         return;
     }
-
-    memset(layers, 0, sizeof(layers));
-    for (bg = 0; bg < 4; bg++)
-    {
-        if (regs.dispcnt & (DISPCNT_BG0_ON << bg))
-            RenderTextBg(bg, line, IO16(REG_OFFSET_BG0HOFS + bg * 4) & 0x1FF,
-                         IO16(REG_OFFSET_BG0VOFS + bg * 4) & 0x1FF, PORT_SCREEN_WIDTH, FALSE, layers[bg]);
-    }
+    ScreenBgs(line, &regs, 0xF, PORT_SCREEN_WIDTH, bgs, &l);
     if (regs.dispcnt & DISPCNT_OBJ_ON)
-        RenderSprites(PORT_SPRITE_SCREEN, line, PORT_SCREEN_WIDTH, layers[LAYER_OBJ], FALSE);
-
-    for (x = 0; x < PORT_SCREEN_WIDTH; x++)
     {
-        for (bg = 0; bg < 5; bg++)
-            px[bg] = &layers[bg][x];
-        out[x] = Composite(px, &regs);
+        l.seen = RenderSprites(PORT_SPRITE_SCREEN, line, PORT_SCREEN_WIDTH, obj, keys, FALSE);
+        l.obj = obj;
+        l.objKeys = keys;
     }
+    Composite(&l, &regs, PORT_SCREEN_WIDTH, out);
 }
 
 // Draws lines y..y+h-1, columns 0..w-1 of the backgrounds as they are now
@@ -433,26 +737,20 @@ void PortCaptureBgLines(int y, int h, int w, uint32_t *out)
 // ignoring the game's horizontal scroll; alpha 0 where it has no pixel.
 void PortCaptureBgMap(int bg, int mapX, int w, int h, uint32_t *out)
 {
-    static struct Pixel line[PORT_SCREEN_WIDTH];
-    struct BlendRegs regs;
-    const struct Pixel *px[5];
-    int y, x, i;
+    u16 line[PORT_SCREEN_WIDTH];
+    int y, x;
 
-    ReadBlendRegs(&regs);
-    regs.bldcnt = 0;
-    regs.effect = 0;
-    for (i = 0; i < 5; i++)
-        px[i] = &sClear;
+    RefreshPalette();
     for (y = 0; y < h; y++)
     {
-        memset(line, 0, sizeof(line));
-        if (regs.dispcnt & (DISPCNT_BG0_ON << bg))
-            RenderTextBg(bg, y, mapX & 0x1FF, IO16(REG_OFFSET_BG0VOFS + bg * 4) & 0x1FF, w, FALSE, line);
+        if (IO16(REG_OFFSET_DISPCNT) & (DISPCNT_BG0_ON << bg))
+            RenderTextBg(bg, y, mapX & 0x1FF, IO16(REG_OFFSET_BG0VOFS + bg * 4) & 0x1FF, w, line);
+        else
+            memset(line, 0, sizeof(line));
+        LineToArgb(line, w, &out[y * w]);
         for (x = 0; x < w; x++)
-        {
-            px[bg] = &line[x];
-            out[y * w + x] = line[x].opaque ? Composite(px, &regs) : 0;
-        }
+            if (!line[x])
+                out[y * w + x] = 0;
     }
 }
 
@@ -460,34 +758,24 @@ void PortCaptureBgMap(int bg, int mapX, int w, int h, uint32_t *out)
 // pixel, the picture is see-through (alpha 0: layouts draw what's under it).
 void PortCaptureBgLayers(int y, int h, int w, uint32_t *out, int mask)
 {
-    static struct Pixel layers[4][PORT_SCREEN_WIDTH];
+    static u16 bgs[4][PORT_SCREEN_WIDTH];
     struct BlendRegs regs;
-    const struct Pixel *px[5];
-    int line, bg, x;
+    struct Layers l = {0};
+    int line, x;
 
+    RefreshPalette();
     ReadBlendRegs(&regs);
     regs.bldcnt = 0;
     regs.effect = 0;
-    px[LAYER_OBJ] = &sClear;
     for (line = y; line < y + h; line++)
     {
-        memset(layers, 0, sizeof(layers));
-        for (bg = 0; bg < 4; bg++)
-        {
-            if ((regs.dispcnt & (DISPCNT_BG0_ON << bg)) && (mask & (1 << bg)))
-                RenderTextBg(bg, line, IO16(REG_OFFSET_BG0HOFS + bg * 4) & 0x1FF,
-                             IO16(REG_OFFSET_BG0VOFS + bg * 4) & 0x1FF, w, FALSE, layers[bg]);
-        }
+        uint32_t *row = &out[(line - y) * w];
+
+        ScreenBgs(line, &regs, mask, w, bgs, &l);
+        Composite(&l, &regs, w, row);
         for (x = 0; x < w; x++)
-        {
-            int any = FALSE;
-            for (bg = 0; bg < 4; bg++)
-            {
-                px[bg] = &layers[bg][x];
-                any |= layers[bg][x].opaque;
-            }
-            out[(line - y) * w + x] = any ? Composite(px, &regs) : 0;
-        }
+            if (!AnyBg(&l, x))
+                row[x] = 0;
     }
 }
 
@@ -503,12 +791,15 @@ static int sPauseX, sPauseY, sPauseSplit;
 static uint32_t sPauseLines[PORT_SCREEN_HEIGHT][PORT_TABLE_WIDTH];
 static void DrawPausePanel(void);
 static int sPopupAtCamera;       // ... and that is where the game's camera is
-// The board layers BG1-BG3 and the table's sprites for the whole table,
-// drawn once per frame.
-static struct Pixel sBoard[3][PORT_TABLE_HEIGHT][PORT_TABLE_WIDTH];
-static struct Pixel sTableSprites[PORT_TABLE_HEIGHT][PORT_TABLE_WIDTH];
+// The board layers BG1-BG3 for the whole table, drawn once per frame (the
+// table's sprites: sTableColors).
+static u16 sBoard[3][PORT_TABLE_HEIGHT][PORT_TABLE_WIDTH];
+static u8 sBoardPriority[3], sBoardOn[3];
+_Static_assert(PORT_TABLE_X == 0 && PORT_TABLE_Y == 0 && PORT_TABLE_WIDTH == PORT_CANVAS_WIDTH
+               && PORT_TABLE_HEIGHT == PORT_CANVAS_HEIGHT, "the table is the whole canvas (PortRenderBegin)");
 // The HUD's pixels (see TakeHudPixels), by GBA screen line.
-static struct Pixel sHud[PORT_SCREEN_HEIGHT][PORT_SCREEN_WIDTH];
+static u16 sHud[PORT_SCREEN_HEIGHT][PORT_SCREEN_WIDTH];
+static u8 sHudPriority[PORT_SCREEN_HEIGHT];
 static struct BlendRegs sHudRegs[PORT_SCREEN_HEIGHT];
 static s16 sHudRightFrom[PORT_SCREEN_HEIGHT];  // screen x where the score row's right half starts, or -1
 static s16 sHudBoltFrom[PORT_SCREEN_HEIGHT];   // screen x of the bolt's column on the score row
@@ -560,14 +851,20 @@ static void KeepTable(const struct BlendRegs *regs);
 
 static const struct PortLayout *sLayout;  // this frame's layout, or NULL
 #define FILL_MAX 64
-static struct Pixel sFill[FILL_MAX][FILL_MAX];  // the fill pattern
+static u16 sFill[FILL_MAX][FILL_MAX];  // the fill pattern
 
-// The fill pattern's pixel under canvas position (x, y), or a clear one.
-static const struct Pixel *FillPixel(int x, int y)
+// The fill pattern under canvas pixels (x, y) to (x + n - 1, y).
+static void FillLine(int x, int y, int n, u16 *out)
 {
-    if (sLayout->fillBg < 0)
-        return &sClear;
-    return &sFill[y % sLayout->fillH][x % sLayout->fillW];
+    const u16 *line = sFill[y % sLayout->fillH];
+    int i, at = x % sLayout->fillW;
+
+    for (i = 0; i < n; i++)
+    {
+        out[i] = line[at];
+        if (++at == sLayout->fillW)
+            at = 0;
+    }
 }
 
 // Whole-screen fades (every layer shown is a fade target) apply to pictures
@@ -670,39 +967,43 @@ static void DrawLayoutImage(uint32_t *canvas, const struct PortLayoutImage *im, 
 
 static void DrawLayoutTile(uint32_t *canvas, const struct PortLayoutTile *t, const struct BlendRegs *regs)
 {
-    static struct Pixel patch[FILL_MAX][FILL_MAX];
-    const struct Pixel *px[5];
-    int x, y, bg;
+    u16 patch[FILL_MAX];
+    uint32_t colors[FILL_MAX];
+    struct Layers l = {0};
+    int x, y, row;
 
     if (!(regs->dispcnt & (DISPCNT_BG0_ON << t->bg)))
         return;
-    memset(patch, 0, sizeof(patch));
-    for (y = 0; y < t->h; y++)
-        RenderTextBg(t->bg, y, t->mapX, t->mapY, t->w, FALSE, patch[y]);
-    for (bg = 0; bg < 5; bg++)
-        px[bg] = &sClear;
-    for (y = 0; y < t->dh; y++)
+    l.bg[t->bg] = patch;
+    l.priority[t->bg] = BgPriority(t->bg);
+    for (row = 0; row < t->h; row++)
     {
-        int cy = t->dy + y;
-        if (cy < 0 || cy >= PortCanvasHeight())
-            continue;
-        for (x = 0; x < t->dw; x++)
+        RenderTextBg(t->bg, row, t->mapX, t->mapY, t->w, patch);
+        Composite(&l, regs, t->w, colors);
+        for (y = row; y < t->dh; y += t->h)
         {
-            int cx = t->dx + x;
-            if (cx < 0 || cx >= PortCanvasWidth())
+            int cy = t->dy + y;
+
+            if (cy < 0 || cy >= PortCanvasHeight())
                 continue;
-            px[t->bg] = &patch[y % t->h][x % t->w];
-            canvas[cy * PortCanvasWidth() + cx] = Composite(px, regs);
+            for (x = 0; x < t->dw; x++)
+            {
+                int cx = t->dx + x;
+
+                if (cx >= 0 && cx < PortCanvasWidth())
+                    canvas[cy * PortCanvasWidth() + cx] = colors[x % t->w];
+            }
         }
     }
 }
 
 static void LayoutBegin(uint32_t *canvas)
 {
-    int width = PortCanvasWidth(), height = PortCanvasHeight();
+    int width = PortCanvasWidth(), height = PortCanvasHeight(), bg = sLayout->fillBg;
     struct BlendRegs regs;
-    const struct Pixel *px[5];
-    int x, y, bg;
+    struct Layers l = {0};
+    u16 fill[MAX_LINE];
+    int x, y;
 
     ReadBlendRegs(&regs);
     if (regs.dispcnt & DISPCNT_FORCED_BLANK)
@@ -712,27 +1013,33 @@ static void LayoutBegin(uint32_t *canvas)
         return;
     }
     memset(sFill, 0, sizeof(sFill));
-    if (sLayout->fillBg >= 0 && (regs.dispcnt & (DISPCNT_BG0_ON << sLayout->fillBg)))
+    if (bg >= 0)
     {
-        int bg = sLayout->fillBg;
-        for (y = 0; y < sLayout->fillH; y++)
+        for (y = 0; y < sLayout->fillH && (regs.dispcnt & (DISPCNT_BG0_ON << bg)); y++)
             RenderTextBg(bg, sLayout->fillY + y, (IO16(REG_OFFSET_BG0HOFS + bg * 4) + sLayout->fillX) & 0x1FF,
-                         IO16(REG_OFFSET_BG0VOFS + bg * 4) & 0x1FF, sLayout->fillW, FALSE, sFill[y]);
+                         IO16(REG_OFFSET_BG0VOFS + bg * 4) & 0x1FF, sLayout->fillW, sFill[y]);
+        l.bg[bg] = fill;
+        l.priority[bg] = BgPriority(bg);
     }
-    px[LAYER_OBJ] = &sClear;
     for (y = 0; y < height; y++)
     {
-        for (x = 0; x < width; x++)
+        uint32_t *row = &canvas[y * width];
+        int period = bg >= 0 ? sLayout->fillH : 1;
+
+        if (sLayout->image)
         {
-            if (sLayout->image)
-            {
-                canvas[y * width + x] = FadeArgb(sLayout->image[y * PORT_CANVAS_WIDTH + x], &regs);
-                continue;
-            }
-            for (bg = 0; bg < 4; bg++)
-                px[bg] = bg == sLayout->fillBg ? FillPixel(x, y) : &sClear;
-            canvas[y * width + x] = Composite(px, &regs);
+            for (x = 0; x < width; x++)
+                row[x] = FadeArgb(sLayout->image[y * PORT_CANVAS_WIDTH + x], &regs);
+            continue;
         }
+        if (y >= period)
+        {
+            memcpy(row, row - period * width, width * 4);
+            continue;
+        }
+        if (bg >= 0)
+            FillLine(0, y, width, fill);
+        Composite(&l, &regs, width, row);
     }
     for (x = 0; x < sLayout->tileCount; x++)
         DrawLayoutTile(canvas, &sLayout->tiles[x], &regs);
@@ -743,104 +1050,104 @@ static void LayoutBegin(uint32_t *canvas)
 // Draws the parts of GBA screen line `line` that the layout places somewhere.
 static void LayoutScanline(int line)
 {
-    static struct Pixel layers[5][PORT_SCREEN_WIDTH];
-    static struct Pixel opaqueObj[PORT_SCREEN_WIDTH];
-    static struct Pixel own[4][PORT_SCREEN_WIDTH];
+    static u16 bgs[4][PORT_SCREEN_WIDTH], own[4][PORT_SCREEN_WIDTH];
+    // The sprites, and only those that aren't semi-transparent.
+    static u16 obj[2][PORT_SCREEN_WIDTH], keys[2][PORT_SCREEN_WIDTH];
     int width = PortCanvasWidth(), height = PortCanvasHeight();
     struct BlendRegs regs;
-    const struct Pixel *px[5];
-    int i, bg, x;
+    struct Layers screen = {0};
+    int seen[2] = {-1, -1};  // (-1: not drawn yet)
+    int i, bg, x, any = FALSE;
 
-    if (line >= PORT_SCREEN_HEIGHT)
-    {
-        for (i = 0; i < sLayout->pieceCount; i++)
-        {
-            if (sLayout->pieces[i].sy + sLayout->pieces[i].h > line && sLayout->pieces[i].sy <= line)
-                break;
-        }
-        if (i == sLayout->pieceCount)
-            return;
-    }
+    for (i = 0; i < sLayout->pieceCount && !any; i++)
+        any = line >= sLayout->pieces[i].sy && line < sLayout->pieces[i].sy + sLayout->pieces[i].h;
+    if (!any)
+        return;
 
     ReadBlendRegs(&regs);
     if (regs.dispcnt & DISPCNT_FORCED_BLANK)
         return;
-    memset(layers, 0, sizeof(layers));
-    for (bg = 0; bg < 4; bg++)
-    {
-        if (regs.dispcnt & (DISPCNT_BG0_ON << bg))
-            RenderTextBg(bg, line, IO16(REG_OFFSET_BG0HOFS + bg * 4) & 0x1FF,
-                         IO16(REG_OFFSET_BG0VOFS + bg * 4) & 0x1FF, PORT_SCREEN_WIDTH, FALSE, layers[bg]);
-    }
-    memset(opaqueObj, 0, sizeof(opaqueObj));
-    if (regs.dispcnt & DISPCNT_OBJ_ON)
-    {
-        RenderSprites(PORT_SPRITE_SCREEN, line, PORT_SCREEN_WIDTH, layers[LAYER_OBJ], FALSE);
-        RenderSprites(PORT_SPRITE_SCREEN, line, PORT_SCREEN_WIDTH, opaqueObj, TRUE);
-    }
+    ScreenBgs(line, &regs, 0xF, PORT_SCREEN_WIDTH, bgs, &screen);
 
     for (i = 0; i < sLayout->pieceCount; i++)
     {
         const struct PortLayoutPiece *pc = &sLayout->pieces[i];
-        int r, cy;
+        int r, from, n, solid = pc->opaqueObjOnly != 0;
 
         if (line < pc->sy || line >= pc->sy + pc->h)
+            continue;
+        // The piece's columns that are on the screen and on the canvas.
+        from = max(0, max(-pc->sx, -pc->dx));
+        n = min(pc->w, min(PORT_SCREEN_WIDTH - pc->sx, width - pc->dx)) - from;
+        if (n <= 0)
             continue;
         // Every canvas row showing this line (more than one if stretched, dh).
         for (r = line - pc->sy; r < (pc->dh ? pc->dh : pc->h); r += pc->h)
         {
-            cy = pc->dy + r;
+            int cy = pc->dy + r, sx = pc->sx + from;
+            struct Layers l = {0};
+            u16 fill[PORT_SCREEN_WIDTH];
+            uint32_t colors[PORT_SCREEN_WIDTH], *out;
+
             if (cy < 0 || cy >= height)
                 continue;
-            if (pc->bgX)
+            for (bg = 0; bg < 4; bg++)
             {
-                // The piece's own scroll: its backgrounds drawn again, from map
-                // x (bgX - 1) at the rectangle's left edge.
-                for (bg = 0; bg < 4; bg++)
+                l.priority[bg] = BgPriority(bg);
+                if (!(pc->layers & (1 << bg)))
+                    continue;
+                if (pc->bgX && (regs.dispcnt & (DISPCNT_BG0_ON << bg)))
                 {
-                    memset(own[bg], 0, sizeof(own[bg]));
-                    if ((pc->layers & (1 << bg)) && (regs.dispcnt & (DISPCNT_BG0_ON << bg)))
-                        RenderTextBg(bg, line, (pc->bgX - 1 - pc->sx) & 0x1FF,
-                                     IO16(REG_OFFSET_BG0VOFS + bg * 4) & 0x1FF, PORT_SCREEN_WIDTH, FALSE, own[bg]);
+                    // The piece's own scroll: its backgrounds drawn again, from map
+                    // x (bgX - 1) at the rectangle's left edge.
+                    RenderTextBg(bg, line, (pc->bgX - 1 - pc->sx) & 0x1FF, IO16(REG_OFFSET_BG0VOFS + bg * 4) & 0x1FF,
+                                 PORT_SCREEN_WIDTH, own[bg]);
+                    l.bg[bg] = own[bg] + sx;
                 }
+                else if (screen.bg[bg])
+                    l.bg[bg] = screen.bg[bg] + sx;
             }
-            for (x = 0; x < pc->w; x++)
+            if ((pc->layers & (1 << LAYER_OBJ)) && (regs.dispcnt & DISPCNT_OBJ_ON))
             {
-                int sx = pc->sx + x, cx = pc->dx + x;
-                int any = FALSE;
+                if (seen[solid] < 0)
+                    seen[solid] = RenderSprites(PORT_SPRITE_SCREEN, line, PORT_SCREEN_WIDTH, obj[solid], keys[solid], solid);
+                l.seen = seen[solid];
+                l.obj = obj[solid] + sx;
+                l.objKeys = keys[solid] + sx;
+            }
+            out = &sCanvas[cy * width + pc->dx + from];
+            if (pc->fillUnder)
+            {
+                // Nothing of this piece at a pixel: keep what's under it.
+                u8 shown[PORT_SCREEN_WIDTH];
 
-                if (sx < 0 || sx >= PORT_SCREEN_WIDTH || cx < 0 || cx >= width)
-                    continue;
-                for (bg = 0; bg < 5; bg++)
+                for (x = 0; x < n; x++)
+                    shown[x] = AnyBg(&l, x) || (l.seen && l.obj[x]);
+                if (sLayout->fillBg >= 0 && !(pc->layers & (1 << sLayout->fillBg)))
                 {
-                    int layer = bg == 4 ? LAYER_OBJ : bg;
-                    if (pc->layers & (1 << bg))
-                    {
-                        if (layer == LAYER_OBJ)
-                            px[layer] = pc->opaqueObjOnly ? &opaqueObj[sx] : &layers[layer][sx];
-                        else
-                            px[layer] = pc->bgX ? &own[layer][sx] : &layers[layer][sx];
-                        any |= px[layer]->opaque;
-                    }
-                    else
-                    {
-                        px[layer] = pc->fillUnder && bg == sLayout->fillBg ? FillPixel(cx, cy) : &sClear;
-                    }
+                    FillLine(pc->dx + from, cy, n, fill);
+                    l.bg[sLayout->fillBg] = fill;
                 }
-                if (!any && pc->fillUnder)
-                    continue;  // nothing of this piece here: keep what's under it
-                if (pc->darken)
-                {
-                    struct BlendRegs dark = regs;
-                    dark.bldcnt = 0x1F | (3 << 6);
-                    dark.dispcnt = 0x1F00;
-                    dark.effect = 3;
-                    dark.evy = pc->darken;
-                    sCanvas[cy * width + cx] = FadeArgb(Composite(px, &regs), &dark);
-                    continue;
-                }
-                sCanvas[cy * width + cx] = Composite(px, &regs);
+                Composite(&l, &regs, n, colors);
+                for (x = 0; x < n; x++)
+                    if (!shown[x])
+                        colors[x] = 0;
             }
+            else
+                Composite(&l, &regs, n, colors);
+            if (pc->darken)
+            {
+                struct BlendRegs dark = regs;
+                dark.bldcnt = 0x1F | (3 << 6);
+                dark.dispcnt = 0x1F00;
+                dark.effect = 3;
+                dark.evy = pc->darken;
+                for (x = 0; x < n; x++)
+                    if (colors[x])
+                        colors[x] = FadeArgb(colors[x], &dark);
+            }
+            for (x = 0; x < n; x++)
+                out[x] = colors[x] ? colors[x] : out[x];
         }
     }
 }
@@ -858,7 +1165,7 @@ static void LayoutScanline(int line)
 #define PANEL_TAB_TEXT_X 17   // strokes of the box's name (as BUTTON CONFIG's)
 #define PANEL_LABEL_X 41      // as TYPE A's
 #define PANEL_VALUE_X 124     // the value's middle, between its arrows
-static u32 sBgLines[PORT_SCREEN_HEIGHT][PORT_SCREEN_WIDTH];
+static uint32_t sBgLines[PORT_SCREEN_HEIGHT][PORT_SCREEN_WIDTH];
 static struct BlendRegs sPanelRegs;
 
 static int PanelRows(void)
@@ -961,6 +1268,8 @@ static void PanelSlider(int y, int level)
 // name to 3. A box with two tabs (KEYS, PAD) gets the second one after the
 // first's slanted edge, its left edge the same slant 2 pixels on.
 #define TAB_GAP 2
+#define PANEL_HAND_LEFT 24
+#define PANEL_BOX_X 10  // a box's left edge
 
 // What PanelSource needs about one panel line, worked out once per line
 // (finding the box and measuring its tab names for each pixel cost ~20 ms
@@ -1034,7 +1343,7 @@ static void PanelSource(const struct PanelLine *p, int x, int *sx, int *sy, int 
             *dim = shown != 1 && k >= 4 && x < end2 + slant;
             return;
         }
-        tab = k >= 4 && x < textEnd + slant;  // the first tab's yellow
+        tab = k >= 4 && x >= PANEL_BOX_X && x < textEnd + slant;  // the first tab's yellow
         *dim = tab && shown != 0;
         if (x >= end2 + 51)
         {
@@ -1055,31 +1364,25 @@ static void PanelSource(const struct PanelLine *p, int x, int *sx, int *sy, int 
 // when it goes on to the bottom, on touch screens).
 static int DrawOptionsPanel(void)
 {
-    static struct Pixel layers[4][PORT_SCREEN_WIDTH];
-    static struct Pixel obj[PORT_SCREEN_WIDTH];
-    const struct Pixel *px[5];
-    int rows = PanelRows(), height = PanelHeight(), last = PORT_SCREEN_HEIGHT + height;
-    int panelTop = PortOptionsPanelTop();
-    int line, x, y, bg, r, b, handRow, shift;
+    static u16 bgs[4][PORT_SCREEN_WIDTH];
+    struct Layers l = {0};
+    int rows = PanelRows(), panelTop = PortOptionsPanelTop(), height = PanelHeight();
+    // (The frame is as tall on every page.)
+    int last = max(PORT_SCREEN_HEIGHT, panelTop + PortOptionsTallestPage());
+    int line, x, y, r, b;
 
+    RefreshPalette();
     ReadBlendRegs(&sPanelRegs);
     // The GBA screen's lines, backgrounds only (no cursor or arrows).
     for (line = 0; line < PORT_SCREEN_HEIGHT; line++)
     {
-        for (bg = 0; bg < 4; bg++)
+        if (sPanelRegs.dispcnt & DISPCNT_FORCED_BLANK)
         {
-            memset(layers[bg], 0, sizeof(layers[bg]));
-            if (sPanelRegs.dispcnt & (DISPCNT_BG0_ON << bg))
-                RenderTextBg(bg, line, IO16(REG_OFFSET_BG0HOFS + bg * 4) & 0x1FF,
-                             IO16(REG_OFFSET_BG0VOFS + bg * 4) & 0x1FF, PORT_SCREEN_WIDTH, FALSE, layers[bg]);
+            memset(sBgLines[line], 0xFF, sizeof(sBgLines[line]));
+            continue;
         }
-        px[LAYER_OBJ] = &sClear;
-        for (x = 0; x < PORT_SCREEN_WIDTH; x++)
-        {
-            for (bg = 0; bg < 4; bg++)
-                px[bg] = &layers[bg][x];
-            sBgLines[line][x] = (sPanelRegs.dispcnt & DISPCNT_FORCED_BLANK) ? 0xFFFFFFFF : Composite(px, &sPanelRegs);
-        }
+        ScreenBgs(line, &sPanelRegs, 0xF, PORT_SCREEN_WIDTH, bgs, &l);
+        Composite(&l, &sPanelRegs, PORT_SCREEN_WIDTH, sBgLines[line]);
     }
     if (PortCanvasWidth() != PORT_CANVAS_WIDTH || PortCanvasHeight() != PORT_CANVAS_HEIGHT)
         last = PortCanvasHeight() - sWindowY;  // the frame goes on to the bottom
@@ -1122,7 +1425,23 @@ static int DrawOptionsPanel(void)
         if ((name = PortOptionsBoxNote(b)) != NULL)
             PortDrawBoldText(PANEL_LABEL_X, PortOptionsRowY(first + count - 2) + PortOptionsRowH(), name, 0xFFB0B0B0, 0xFF000000, PanelPut);
     }
-    for (r = 0; r < rows; r++)
+    // The page tabs, on the frame: yellow, the ones not shown darker.
+    for (b = 0; b < PortOptionsPageCount(); b++)
+    {
+        int tx, ty, tw, th, i, j, on = b == PortOptionsPage();
+        const char *name = PortOptionsPageTab(b, &tx, &ty, &tw, &th);
+
+        for (j = 0; j < th; j++)
+            for (i = 0; i < tw; i++)
+            {
+                int corner = (i == 0 || i == tw - 1) + (j == 0 || j == th - 1) == 2;
+
+                if (!corner)
+                    PanelPut(tx + i, ty + j, i == 0 || i == tw - 1 || j == 0 || j == th - 1 ? 0xFF000000 : on ? 0xFFFFD800 : 0xFFB88A10);
+            }
+        PortDrawBoldText(tx + (tw - PortBoldTextWidth(name)) / 2, ty + (th - 5) / 2, name, on ? 0xFFFFFFFF : 0xFFD8D8D8, 0xFF000000, PanelPut);
+    }
+    for (r = 1; r < rows; r++)
     {
         const char *value = PortOptionsRowValue(r);
         int ry = PortOptionsRowY(r);
@@ -1136,43 +1455,60 @@ static int DrawOptionsPanel(void)
         }
         else if (PortOptionsRowHasArrows(r))
         {
-            PanelArrow(PANEL_VALUE_X - 26, ry, -1);
-            PanelArrow(PANEL_VALUE_X + 24, ry, 1);
+            int dim = PortOptionsRowDim(r);
+            if (!dim)
+            {
+                PanelArrow(PANEL_VALUE_X - 26, ry, -1);
+                PanelArrow(PANEL_VALUE_X + 24, ry, 1);
+            }
             PortDrawBoldText(PANEL_VALUE_X - PortBoldTextWidth(value) / 2, ry, value,
-                             PortOptionsRowEdited(r) ? 0xFFFFD84A : 0xFFFFFFFF, 0xFF000000, PanelPut);
+                             dim ? 0xFFA0A0A0 : PortOptionsRowEdited(r) ? 0xFFFFD84A : 0xFFFFFFFF, 0xFF000000, PanelPut);
         }
         else
         {
             PortDrawBoldText(PortOptionsRowKeysX(r), ry, value, 0xFFFFFFFF, 0xFF000000, PanelPut);
         }
     }
+    return sWindowY + last;
+}
+
+// Over everything else, the screen's carried-out edges too (PortRenderEnd).
+static void DrawOptionsHand(void)
+{
+    static u16 obj[PORT_SCREEN_WIDTH], keys[PORT_SCREEN_WIDTH];
+    struct Layers l = {0};
+    int line, x, handRow, shift, left;
+
     // The hand cursor, when options.c put it on a row: its sprite's lines
     // at PORT_OPTIONS_HAND_Y are drawn `shift` lines lower, at the row.
     sOnlySprite = PortOptionsHandSprite(&handRow);
     shift = sOnlySprite >= 0 ? PortOptionsRowY(handRow) - 2 - PORT_OPTIONS_HAND_Y : 0;
+    // (On a box's name tabs: beside them, at the box's edge.)
+    left = sOnlySprite >= 0 && PortOptionsRowIsTabs(handRow) ? PANEL_HAND_LEFT : 0;
     if (sOnlySprite >= 0 && (sPanelRegs.dispcnt & DISPCNT_OBJ_ON))
     {
         for (line = PORT_SCREEN_HEIGHT; line < 256; line++)
         {
-            memset(obj, 0, sizeof(obj));
-            RenderSprites(PORT_SPRITE_SCREEN, line, PORT_SCREEN_WIDTH, obj, FALSE);
+            uint32_t colors[PORT_SCREEN_WIDTH];
+            int cy = sWindowY + line + shift;
+
+            memset(&l, 0, sizeof(l));
+            l.seen = RenderSprites(PORT_SPRITE_SCREEN, line, PORT_SCREEN_WIDTH, obj, keys, FALSE);
+            l.obj = obj;
+            l.objKeys = keys;
+            if (!l.seen || cy < 0 || cy >= PortCanvasHeight())
+                continue;
+            Composite(&l, &sPanelRegs, PORT_SCREEN_WIDTH, colors);
             for (x = 0; x < PORT_SCREEN_WIDTH; x++)
             {
-                if (!obj[x].opaque)
-                    continue;
-                for (bg = 0; bg < 4; bg++)
-                    px[bg] = &sClear;
-                px[LAYER_OBJ] = &obj[x];
-                {
-                    int cx = sWindowX + x, cy = sWindowY + line + shift;
-                    if (cx >= 0 && cx < PortCanvasWidth() && cy >= 0 && cy < PortCanvasHeight())
-                        sCanvas[cy * PortCanvasWidth() + cx] = Composite(px, &sPanelRegs);
-                }
+                int cx = sWindowX + x - left;
+
+                if (obj[x] && cx >= 0 && cx < PortCanvasWidth())
+                    sCanvas[cy * PortCanvasWidth() + cx] = colors[x];
             }
         }
     }
     sOnlySprite = -1;
-    return sWindowY + last;
 }
 
 // After the frame's lines: a GBA-sized screen (no layout) on a menu canvas
@@ -1184,8 +1520,9 @@ static int DrawOptionsPanel(void)
 // the SOUND box) scrolls: a finger drags it (PortOptionsScrollBy) and it
 // follows the cursor when keys, a pad or the mouse wheel move it. On touch
 // screens it starts under the BACK button.
-#define OPTIONS_TOP_CLEAR (PortTouchEnabled() ? 40 : 0)
+#define OPTIONS_TOP_CLEAR (PortTouchEnabled() && PortTallMenus() ? 40 : 0)
 #define OPTIONS_BOTTOM_CLEAR (PortTouchEnabled() ? 8 : 0)
+#define WIDE_EDGE 6
 static int sOptionsScroll, sOptionsMaxScroll, sOptionsLastRow = -2;
 
 int PortOptionsScrollBy(int dy)
@@ -1225,7 +1562,7 @@ static void OptionsScrollFollow(int height)
         sOptionsScroll = 0;
 }
 
-void PortRenderEnd(void)
+static void FinishCanvas(void)
 {
     int width = PortCanvasWidth(), height = PortCanvasHeight(), x, y;
     int x0 = sWindowX, x1 = sWindowX + PORT_SCREEN_WIDTH, y0 = sWindowY, y1 = sWindowY + PORT_SCREEN_HEIGHT;
@@ -1239,9 +1576,20 @@ void PortRenderEnd(void)
         return;
     if (gMain.mainState == STATE_INTRO)
         return;  // the intro's moving scenes would smear; black bars there
-    for (y = y0 < 0 ? 0 : y0; y < y1; y++)  // (Options, scrolled: y0 is above the canvas)
+    for (y = y0 < 0 ? 0 : y0; y < y1 && y < height; y++)  // (Options, scrolled: y0 is above the canvas)
     {
         uint32_t *row = &sCanvas[y * width];
+
+        if (PortTouchWide() && gMain.mainState != STATE_TITLE)
+        {
+            // The GBA's own menus on a wide screen: most end in a thin grey
+            // and black edge, so what's just inside it is carried out.
+            for (x = 0; x < x0 + WIDE_EDGE; x++)
+                row[x] = row[x0 + WIDE_EDGE];
+            for (x = x1 - WIDE_EDGE; x < width; x++)
+                row[x] = row[x1 - WIDE_EDGE - 1];
+            continue;
+        }
         for (x = 0; x < x0; x++)
             row[x] = row[x0];
         for (x = x1; x < width; x++)
@@ -1253,18 +1601,42 @@ void PortRenderEnd(void)
         memcpy(&sCanvas[y * width], &sCanvas[(y1 - 1) * width], width * 4);
 }
 
+// Table line y's board layers and sprites, those that `regs` has on.
+static void BoardLayers(int y, const struct BlendRegs *regs, struct Layers *l)
+{
+    int bg;
+
+    for (bg = 1; bg < 4; bg++)
+    {
+        l->bg[bg] = sBoardOn[bg - 1] && (regs->dispcnt & (DISPCNT_BG0_ON << bg)) ? sBoard[bg - 1][y] : NULL;
+        l->priority[bg] = sBoardPriority[bg - 1];
+    }
+    l->seen = regs->dispcnt & DISPCNT_OBJ_ON ? sTableSeen[y] : 0;
+    l->obj = sTableColors[y];
+    l->objKeys = sTableKeys[y];
+}
+
+void PortRenderEnd(void)
+{
+    FinishCanvas();
+    if (!sTableMode && !sLayout && sWindowX >= 0 && PanelRows())
+        DrawOptionsHand();
+}
+
 void PortRenderBegin(uint32_t *canvas)
 {
     int width, height, menu;
     struct BlendRegs regs;
-    const struct Pixel *px[5];
-    int i, x, y, bg;
+    int i, y, bg;
     int wasTable, cameraX, cameraY;
 
     // A game keeps the table's canvas; everything else gets the menu size.
     menu = !MainBoardShown() && gMain.mainState != STATE_GAME_MAIN;
     sFrameW = menu ? sMenuW : PORT_CANVAS_WIDTH;
     sFrameH = menu ? sMenuH : PORT_CANVAS_HEIGHT;
+    if (menu && PortTouchWide())
+        // (Options has more to show than the GBA's 160 lines.)
+        PortTouchMenuSize(gMain.mainState == STATE_OPTIONS ? 240 : PORT_SCREEN_HEIGHT, &sFrameW, &sFrameH);
     width = PortCanvasWidth();
     height = PortCanvasHeight();
     sCanvas = canvas;
@@ -1279,11 +1651,24 @@ void PortRenderBegin(uint32_t *canvas)
     else
     {
         LoadHardwareSprites();
+        PrepareSprites();
     }
+    RefreshPalette();
     if (!gPortStaticView)
     {
         sWindowX = sWindowY = 0;
+        PortViewMenu(width, height);
         return;
+    }
+    if (menu)
+        PortViewMenu(width, height);
+    else if (!sTableMode)
+    {
+        int top = (PORT_CANVAS_HEIGHT - PORT_SCREEN_HEIGHT) / 2, bottom = top + PORT_SCREEN_HEIGHT;
+
+        if (gMain.selectedField >= FIELD_BONUS_START)
+            PortBonusSceneLines(&top, &bottom);
+        PortViewScene(top, bottom);
     }
     if (!sTableMode && (sLayout = PortScreenLayout()) != NULL)
     {
@@ -1295,13 +1680,11 @@ void PortRenderBegin(uint32_t *canvas)
         // The GBA screen centered, on black (on a bigger menu canvas its
         // edges are carried out to the canvas's edges, PortRenderEnd).
         sWindowX = (width - PORT_SCREEN_WIDTH) / 2;
-        // Options: centered with its boxes (on touch screens they end
-        // above the GBA screen's end; the frame goes on under them). If
-        // they don't quite fit (PC: 4 lines with E-READER), the frame under
-        // the last box runs off the bottom instead of the screen's top.
-        sWindowY = (height - (PanelRows() ? PortOptionsPanelTop() + PortOptionsPanelHeight() : PORT_SCREEN_HEIGHT)) / 2;
-        if (sWindowY < 0)
-            sWindowY = 0;
+        // Options: centered as if its tallest page was shown, so the screen
+        // stays where it is when the page changes.
+        sWindowY = (height - (PanelRows() ? PortOptionsPanelTop() + PortOptionsTallestPage() : PORT_SCREEN_HEIGHT)) / 2;
+        if (sWindowY < (PanelRows() ? OPTIONS_TOP_CLEAR : 0))
+            sWindowY = PanelRows() ? OPTIONS_TOP_CLEAR : 0;
         if (gMain.mainState != STATE_OPTIONS)
             sOptionsScroll = 0, sOptionsLastRow = -2;
         sOptionsMaxScroll = 0;
@@ -1323,6 +1706,14 @@ void PortRenderBegin(uint32_t *canvas)
     cameraY = IO16(REG_OFFSET_BG3VOFS) & 0x1FF;
     if (cameraX >= 256) cameraX -= 512;
     if (cameraY >= 256 + 128) cameraY -= 512;  // small negative scrolls (shake at the top)
+    {
+        // (The picture's own place doesn't follow tilts and shakes: the
+        // whole table is drawn moved for those, PortTableWobble.)
+        int dx, dy;
+
+        PortTableWobble(&dx, &dy);
+        PortViewTable(cameraY + dy, PortSceneFramed(), !wasTable);
+    }
     PortPopupWindow(cameraX, cameraY, !wasTable, &sBoardX, &sBoardY);
     sPopupAtCamera = sBoardX == cameraX && sBoardY == cameraY;
     // Paused while the GBA screen is somewhere else (a scene at the camera,
@@ -1342,6 +1733,7 @@ void PortRenderBegin(uint32_t *canvas)
     }
     if (sPauseSplit)
         memset(sPauseLines, 0, sizeof(sPauseLines));
+    PrepareSprites();
     sWindowX = PORT_TABLE_X + sBoardX;
     sWindowY = PORT_TABLE_Y + sBoardY;
 
@@ -1353,44 +1745,29 @@ void PortRenderBegin(uint32_t *canvas)
         return;
     }
 
-    memset(sBoard, 0, sizeof(sBoard));
     for (bg = 1; bg < 4; bg++)
     {
-        if (!(regs.dispcnt & (DISPCNT_BG0_ON << bg)))
-            continue;
-        for (y = 0; y < PORT_TABLE_HEIGHT; y++)
-            RenderTextBg(bg, y, 0, 0, PORT_TABLE_WIDTH, TRUE, sBoard[bg - 1][y]);
+        sBoardPriority[bg - 1] = BgPriority(bg);
+        sBoardOn[bg - 1] = (regs.dispcnt & (DISPCNT_BG0_ON << bg)) != 0;
+        if (sBoardOn[bg - 1])
+            RenderBoardBg(bg, sBoard[bg - 1]);
     }
-    memset(sTableSprites, 0, sizeof(sTableSprites));
+    memset(sTableSeen, 0, sizeof(sTableSeen));
     memset(sHud, 0, sizeof(sHud));
     memset(sHudRightFrom, -1, sizeof(sHudRightFrom));
     memset(sHudTimerFrom, -1, sizeof(sHudTimerFrom));
     if (regs.dispcnt & DISPCNT_OBJ_ON)
-    {
-        for (y = 0; y < PORT_TABLE_HEIGHT; y++)
-            RenderSprites(PORT_SPRITE_TABLE, y, PORT_TABLE_WIDTH, sTableSprites[y], FALSE);
-    }
+        RenderTableSprites();
 
     // Everything outside the GBA screen: board layers and the table's
     // sprites. The screen part gets drawn over this line by line in
     // PortRenderScanline.
-    px[LAYER_BG0] = &sClear;
-    for (y = 0; y < height; y++)
+    for (y = 0; y < PORT_TABLE_HEIGHT; y++)
     {
-        int ty = y - PORT_TABLE_Y;
-        for (x = 0; x < width; x++)
-        {
-            int tx = x - PORT_TABLE_X;
-            if (ty < 0 || ty >= PORT_TABLE_HEIGHT || tx < 0 || tx >= PORT_TABLE_WIDTH)
-            {
-                canvas[y * width + x] = 0xFF000000;
-                continue;
-            }
-            for (bg = 1; bg < 4; bg++)
-                px[bg] = &sBoard[bg - 1][ty][tx];
-            px[LAYER_OBJ] = &sTableSprites[ty][tx];
-            canvas[y * width + x] = Composite(px, &regs);
-        }
+        struct Layers l = {0};
+
+        BoardLayers(y, &regs, &l);
+        Composite(&l, &regs, PORT_TABLE_WIDTH, &canvas[y * PORT_TABLE_WIDTH]);
     }
     KeepTable(&regs);
 }
@@ -1457,7 +1834,7 @@ static void KeepTable(const struct BlendRegs *regs)
 #define HUD_TIMER_Y 8
 
 // Returns TRUE on the score row's lines (none of BG0 there belongs to the screen).
-static int TakeHudPixels(int line, struct Pixel *bg0, const struct BlendRegs *regs)
+static int TakeHudPixels(int line, u16 *bg0, const struct BlendRegs *regs)
 {
     int hofs = IO16(REG_OFFSET_BG0HOFS) & 0x1FF;
     int mapRow = (((line + IO16(REG_OFFSET_BG0VOFS)) & 0x1FF) >> 3);
@@ -1479,58 +1856,76 @@ static int TakeHudPixels(int line, struct Pixel *bg0, const struct BlendRegs *re
         sHudTimerRow[line] = ((line + IO16(REG_OFFSET_BG0VOFS)) & 0x1FF) - HUD_TIMER_MAP_ROW * 8;
     }
     sHudRegs[line] = *regs;
+    sHudPriority[line] = BgPriority(0);
     for (x = from < 0 ? 0 : from; x < to && x < PORT_SCREEN_WIDTH; x++)
     {
         sHud[line][x] = bg0[x];
-        bg0[x].opaque = FALSE;
+        bg0[x] = 0;
     }
     return mapRow == HUD_SCORE_MAP_ROW || mapRow == HUD_SCORE_MAP_ROW + 1;
 }
 
+// HUD pixels `hud` (a whole table line, 0: none) over table line y, combined
+// with the registers of their GBA line.
+static void DrawHudLine(int line, int y, const u16 *hud)
+{
+    uint32_t colors[PORT_TABLE_WIDTH], *out = &sCanvas[y * PORT_TABLE_WIDTH];
+    struct Layers l = {0};
+    int x;
+
+    BoardLayers(y, &sHudRegs[line], &l);
+    l.bg[0] = hud;
+    l.priority[0] = sHudPriority[line];
+    Composite(&l, &sHudRegs[line], PORT_TABLE_WIDTH, colors);
+    for (x = 0; x < PORT_TABLE_WIDTH; x++)
+        if (hud[x])
+            out[x] = colors[x];
+}
+
 static void DrawHud(void)
 {
-    int width = PortCanvasWidth();
-    const struct Pixel *px[5];
-    int hudX, hudY, line, x, bg;
+    int hudX, hudY, line, x;
 
     PortHudSpot(&hudX, &hudY);
     for (line = 0; line < PORT_SCREEN_HEIGHT; line++)
     {
-        int by = hudY + line;
+        u16 hud[PORT_TABLE_WIDTH] = {0};
+        int by = hudY + line, any = FALSE;
+
         if (sHudTimerFrom[line] >= 0)
         {
             // The timer, over the table.
-            int ty = HUD_TIMER_Y + sHudTimerRow[line];
+            int ty = HUD_TIMER_Y + sHudTimerRow[line], top, bottom;
+
+            if (PortHudFollows(&top, &bottom))
+                ty += top;
             for (x = 0; x < HUD_TIMER_W; x++)
             {
-                int sx = sHudTimerFrom[line] + x, tx = HUD_TIMER_X + x;
-                if (sx < 0 || sx >= PORT_SCREEN_WIDTH || !sHud[line][sx].opaque)
-                    continue;
-                px[LAYER_BG0] = &sHud[line][sx];
-                for (bg = 1; bg < 4; bg++)
-                    px[bg] = (sHudRegs[line].dispcnt & (DISPCNT_BG0_ON << bg)) ? &sBoard[bg - 1][ty][tx] : &sClear;
-                px[LAYER_OBJ] = (sHudRegs[line].dispcnt & DISPCNT_OBJ_ON) ? &sTableSprites[ty][tx] : &sClear;
-                sCanvas[(PORT_TABLE_Y + ty) * width + PORT_TABLE_X + tx] = Composite(px, &sHudRegs[line]);
+                int sx = sHudTimerFrom[line] + x;
+                if (sx >= 0 && sx < PORT_SCREEN_WIDTH)
+                    hud[HUD_TIMER_X + x] = sHud[line][sx];
             }
+            DrawHudLine(line, ty, hud);
             continue;
         }
-        if (by < 0 || by >= PORT_TABLE_HEIGHT)
+        if (by < 0 || by >= PORT_TABLE_HEIGHT || PortHudRowHidden())
             continue;
         for (x = 0; x < PORT_SCREEN_WIDTH; x++)
         {
             int bx = hudX + x;
+            if (!sHud[line][x])
+                continue;
             if (sHudRightFrom[line] >= 0 && x >= sHudBoltFrom[line])
                 bx += HUD_BOLT_SHIFT;
             else if (sHudRightFrom[line] >= 0 && x >= sHudRightFrom[line])
                 bx += HUD_RIGHT_SHIFT;
-            if (!sHud[line][x].opaque || bx < 0 || bx >= PORT_TABLE_WIDTH)
+            if (bx < 0 || bx >= PORT_TABLE_WIDTH)
                 continue;
-            px[LAYER_BG0] = &sHud[line][x];
-            for (bg = 1; bg < 4; bg++)
-                px[bg] = (sHudRegs[line].dispcnt & (DISPCNT_BG0_ON << bg)) ? &sBoard[bg - 1][by][bx] : &sClear;
-            px[LAYER_OBJ] = (sHudRegs[line].dispcnt & DISPCNT_OBJ_ON) ? &sTableSprites[by][bx] : &sClear;
-            sCanvas[(PORT_TABLE_Y + by) * width + PORT_TABLE_X + bx] = Composite(px, &sHudRegs[line]);
+            hud[bx] = sHud[line][x];
+            any = TRUE;
         }
+        if (any)
+            DrawHudLine(line, by, hud);
     }
 }
 
@@ -1538,26 +1933,26 @@ static void DrawHud(void)
 // that line's blend registers, into sPauseLines; PortRenderEnd puts it on.
 static void PausePanelLine(int line)
 {
-    static struct Pixel sprites[PORT_TABLE_WIDTH];
+    static u16 colors[PORT_TABLE_WIDTH], keys[PORT_TABLE_WIDTH];
     struct BlendRegs regs;
-    const struct Pixel *px[5] = {&sClear, &sClear, &sClear, &sClear, &sClear};
+    struct Layers l = {0};
     int x;
 
     ReadBlendRegs(&regs);
     if ((regs.dispcnt & DISPCNT_FORCED_BLANK) || !(regs.dispcnt & DISPCNT_OBJ_ON))
         return;
-    memset(sprites, 0, sizeof(sprites));
     sScreenLeft = sPauseX;
     sScreenWide = TRUE;
-    RenderSprites(PORT_SPRITE_PAUSE, line, PORT_TABLE_WIDTH, sprites, FALSE);
+    l.seen = RenderSprites(PORT_SPRITE_PAUSE, line, PORT_TABLE_WIDTH, colors, keys, FALSE);
     sScreenWide = FALSE;
+    if (!l.seen)
+        return;
+    l.obj = colors;
+    l.objKeys = keys;
+    Composite(&l, &regs, PORT_TABLE_WIDTH, sPauseLines[line]);
     for (x = 0; x < PORT_TABLE_WIDTH; x++)
-    {
-        if (!sprites[x].opaque)
-            continue;
-        px[LAYER_OBJ] = &sprites[x];
-        sPauseLines[line][x] = Composite(px, &regs);
-    }
+        if (!colors[x])
+            sPauseLines[line][x] = 0;
 }
 
 static void DrawPausePanel(void)
@@ -1583,13 +1978,15 @@ static void DrawPausePanel(void)
 // VCount handler) still apply.
 void PortRenderScanline(int line)
 {
-    static struct Pixel layers[2][PORT_TABLE_WIDTH];  // BG0, sprites
+    static u16 bg0[PORT_TABLE_WIDTH], obj[PORT_TABLE_WIDTH], keys[PORT_TABLE_WIDTH];
     int width = PortCanvasWidth();
     int cy = sWindowY + line, by = sBoardY + line;
     struct BlendRegs regs;
-    const struct Pixel *px[5];
+    struct Layers l = {0};
     uint32_t *out;
-    int x, bg, left;
+    int x, left, seen = 0, bg0On = FALSE;
+
+    RefreshPalette();  // (the VCount handler may have changed it)
 
     if (!sTableMode && sLayout)
     {
@@ -1620,27 +2017,26 @@ void PortRenderScanline(int line)
         return;  // PortRenderBegin already filled the canvas
     // The GBA screen is 240 wide and the table 256: banners, panels and
     // scene bands (BG0, screen sprites) are drawn across the whole table
-    // width, so they reach both edges. layers[][i] is table column i, screen
+    // width, so they reach both edges: pixel i is table column i, screen
     // x i - left. BG0's map is 256 wide, so it just wraps on.
     left = sBoardX;
-    memset(layers, 0, sizeof(layers));
     if (regs.dispcnt & DISPCNT_BG0_ON)
     {
+        bg0On = TRUE;
         RenderTextBg(0, line, (IO16(REG_OFFSET_BG0HOFS) - left) & 0x1FF, IO16(REG_OFFSET_BG0VOFS) & 0x1FF,
-                     PORT_TABLE_WIDTH, FALSE, layers[0]);
-        if (left >= 0 && left <= PORT_TABLE_WIDTH - PORT_SCREEN_WIDTH
-            && TakeHudPixels(line, layers[0] + left, &regs))
+                     PORT_TABLE_WIDTH, bg0);
+        if (left >= 0 && left <= PORT_TABLE_WIDTH - PORT_SCREEN_WIDTH && TakeHudPixels(line, bg0 + left, &regs))
         {
             for (x = 0; x < PORT_TABLE_WIDTH; x++)
                 if (x < left || x >= left + PORT_SCREEN_WIDTH)
-                    layers[0][x].opaque = FALSE;  // the score row's ends aren't screen
+                    bg0[x] = 0;  // the score row's ends aren't screen
         }
     }
     if (regs.dispcnt & DISPCNT_OBJ_ON)
     {
         sScreenLeft = left;
         sScreenWide = TRUE;
-        RenderSprites(PORT_SPRITE_SCREEN, line, PORT_TABLE_WIDTH, layers[1], FALSE);
+        seen = RenderSprites(PORT_SPRITE_SCREEN, line, PORT_TABLE_WIDTH, obj, keys, FALSE);
         sScreenWide = FALSE;
     }
 
@@ -1652,52 +2048,49 @@ void PortRenderScanline(int line)
     if (left >= 0 && left <= PORT_TABLE_WIDTH - PORT_SCREEN_WIDTH)
     {
         int right = left + PORT_SCREEN_WIDTH - 1;
-        int both = layers[1][left].opaque && layers[1][right].opaque;
+        int both = seen && obj[left] && obj[right];
         for (x = right + 1; x < PORT_TABLE_WIDTH; x++)
         {
-            if (!layers[0][x].opaque && layers[0][x - 16].opaque)
-                layers[0][x] = layers[0][x - 16];
-            if (both && !layers[1][x].opaque)
-                layers[1][x] = layers[1][right];
+            if (bg0On && !bg0[x])
+                bg0[x] = bg0[x - 16];
+            if (both && !obj[x])
+                obj[x] = obj[right], keys[x] = keys[right];
         }
         for (x = left - 1; x >= 0; x--)
         {
-            if (!layers[0][x].opaque && layers[0][x + 16].opaque)
-                layers[0][x] = layers[0][x + 16];
-            if (both && !layers[1][x].opaque)
-                layers[1][x] = layers[1][left];
+            if (bg0On && !bg0[x])
+                bg0[x] = bg0[x + 16];
+            if (both && !obj[x])
+                obj[x] = obj[left], keys[x] = keys[left];
         }
     }
 
-    for (x = 0; x < PORT_TABLE_WIDTH; x++)
+    if (by >= 0 && by < PORT_TABLE_HEIGHT)
     {
-        int cx = PORT_TABLE_X + x, bx = x;
-        int onBoard = by >= 0 && by < PORT_TABLE_HEIGHT;
-        const struct Pixel *screenSprite = &layers[1][x];
-
-        if (cx < 0 || cx >= width)
-            continue;
+        BoardLayers(by, &regs, &l);
         // Screen sprites and table sprites: the front-most one, as on the GBA,
         // while the GBA screen is drawn at the game's camera. Anywhere else
         // (pop-ups in the middle of the table) the table sprites under it
         // aren't the ones the GBA shows with it, so the screen's go on top
         // (Ruby's Sharpedo was over GAME OVER's R).
-        if (onBoard && (regs.dispcnt & DISPCNT_OBJ_ON))
+        if (seen && l.seen)
         {
-            const struct Pixel *tableSprite = &sTableSprites[by][bx];
-            if (tableSprite->opaque && (!screenSprite->opaque
-                                        || (sPopupAtCamera
-                                            && (tableSprite->priority < screenSprite->priority
-                                                || (tableSprite->priority == screenSprite->priority
-                                                    && tableSprite->index < screenSprite->index)))))
-                screenSprite = tableSprite;
+            for (x = 0; x < PORT_TABLE_WIDTH; x++)
+            {
+                if (l.obj[x] && (!obj[x] || (sPopupAtCamera && (l.objKeys[x] & KEY_ORDER) < (keys[x] & KEY_ORDER))))
+                    obj[x] = l.obj[x], keys[x] = l.objKeys[x];
+            }
         }
-        px[LAYER_BG0] = &layers[0][x];
-        px[LAYER_OBJ] = screenSprite;
-        for (bg = 1; bg < 4; bg++)
-            px[bg] = onBoard && (regs.dispcnt & (DISPCNT_BG0_ON << bg)) ? &sBoard[bg - 1][by][bx] : &sClear;
-        out[cx] = Composite(px, &regs);
     }
+    if (seen)
+    {
+        l.seen |= seen;
+        l.obj = obj;
+        l.objKeys = keys;
+    }
+    l.bg[0] = bg0On ? bg0 : NULL;
+    l.priority[0] = BgPriority(0);
+    Composite(&l, &regs, PORT_TABLE_WIDTH, out);
     if (line == PORT_SCREEN_HEIGHT - 1)
         DrawHud();
 }

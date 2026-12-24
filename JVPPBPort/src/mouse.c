@@ -36,7 +36,8 @@
 #include "constants/board/main_board.h"
 #include "jvppbport.h"
 
-#define MAX_TARGETS 40
+#define MAX_TARGETS 48
+#define PAGE_TABS 100    // Target.tabBox: Options' page tabs
 #define STUCK_FRAMES 30  // give up moving the cursor if it doesn't move for this long
 #define MAX_QUEUED 8
 
@@ -170,6 +171,23 @@ static void OptionsScreen(struct Screen *s)
         {
             int x, y;
 
+            if (i == 0)
+            {
+                // The page tabs.
+                int page, w, h;
+
+                for (page = 0; page < PortOptionsPageCount(); page++)
+                {
+                    PortOptionsPageTab(page, &x, &y, &w, &h);
+                    PortScreenToCanvas(x, y - 1, &x, &y);
+                    Add(s, x, y, w + 1, h + 3, -1, 0, TRUE);
+                    s->targets[s->count - 1].tabBox = PAGE_TABS;
+                    s->targets[s->count - 1].tab = page;
+                }
+                continue;
+            }
+            if (PortOptionsRowIsTabs(i))
+                continue;  // (below)
             PortScreenToCanvas(16, PortOptionsRowY(i) - 3 - (PortOptionsRowH() - 12) / 2, &x, &y);
             if (cursor == OPTIONS_SCREEN + i && PortOptionsRowHasArrows(i))
             {
@@ -237,8 +255,8 @@ static void FieldSelect(struct Screen *s)
 {
     int speed, state = PortFieldSelectState(&speed), field, chosen, x, y, w, h;
 
-    if (!gPortStaticView)
-        return;
+    if (!PortTallMenus())
+        return;  // (a tap is A, a swipe Left / Right)
     s->prev = DPAD_LEFT;
     s->next = DPAD_RIGHT;
     s->clickConfirms = FALSE;
@@ -279,7 +297,7 @@ int PortFieldSpeedRect(int *x, int *y, int *w, int *h)
 {
     int speed;
 
-    if (!gPortStaticView || gMain.mainState != STATE_FIELD_SELECT || gMain.subState != FIELD_SELECT_INPUT
+    if (!PortTallMenus() || gMain.mainState != STATE_FIELD_SELECT || gMain.subState != FIELD_SELECT_INPUT
         || PortFieldSelectState(&speed) != FIELD_SELECT_BALL_SPEED)
         return FALSE;
     PortFieldSelectRect(2, x, y, w, h);
@@ -288,7 +306,7 @@ int PortFieldSpeedRect(int *x, int *y, int *w, int *h)
 
 static void PokedexList(struct Screen *s)
 {
-    int rows = gPortStaticView ? PortDexListRows() : 5, i, x, y, w, h;
+    int rows = PortTallMenus() ? PortDexListRows() : 5, i, x, y, w, h;
 
     s->current = gPokedexSelectedMon;
     s->prev = DPAD_UP;
@@ -298,11 +316,11 @@ static void PokedexList(struct Screen *s)
     s->first = 0;
     s->last = gPokedexListEntryCount - 1;
     s->wait = &gPokedexScrollWaitFrames;
-    s->drag = gPortStaticView;
+    s->drag = PortTallMenus();
     for (i = 0; i < rows && gPokedexListPosition + i < gPokedexListEntryCount; i++)
     {
         // Rows past the game's 5 are pictures: canvas places (layouts.c).
-        if (gPortStaticView)
+        if (PortTallMenus())
         {
             PortDexRowRect(i, &x, &y, &w, &h);
             Add(s, x, y, w, h, gPokedexListPosition + i, 0, TRUE);
@@ -425,6 +443,11 @@ static void DescribeScreen(struct Screen *s)
     memset(s, 0, sizeof(*s));
     s->current = -1;
     s->clickConfirms = TRUE;
+    if (PortRetroLoginOpen())
+    {
+        s->noClicks = TRUE;  // (it takes clicks itself, retro.c)
+        return;
+    }
     if (PortConfirmOpen())
     {
         // KEEP / UNDO, as menu items so hovering picks one and a click presses it.
@@ -635,7 +658,10 @@ u16 PortMouseButtons(const struct PortMouse *m)
         {
             if (hit->tabBox >= 0)
             {
-                PortOptionsSelectTab(hit->tabBox, hit->tab);
+                if (hit->tabBox == PAGE_TABS)
+                    PortOptionsSetPage(hit->tab);
+                else
+                    PortOptionsSelectTab(hit->tabBox, hit->tab);
                 m4aSongNumStart(SE_MENU_SELECT);
             }
             else if (hit->button)

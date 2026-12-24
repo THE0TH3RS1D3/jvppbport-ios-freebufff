@@ -65,8 +65,8 @@ SDL_CFLAGS := -I$(BUILD)/sdl/install/include -D__USE_MINGW_ANSI_STDIO=1
 # DLLs. -mwindows: no console window (messages go to a log file, see
 # JVPPBPort/src/system.c).
 SDL_LIBS   := $(BUILD)/sdl/install/lib/libSDL3.a -mwindows \
-              -Wl,--dynamicbase -Wl,--nxcompat -Wl,--high-entropy-va -lm -lkernel32 -luser32 -lgdi32 -lwinmm \
-              -limm32 -lole32 -loleaut32 -lversion -luuid -ladvapi32 -lsetupapi -lshell32 -ldinput8 -lcomdlg32 \
+              -Wl,--dynamicbase -Wl,--nxcompat -Wl,--high-entropy-va -lm -lwinhttp -lkernel32 -luser32 -lgdi32 -lwinmm \
+              -limm32 -lole32 -loleaut32 -lversion -luuid -ladvapi32 -lsetupapi -lshell32 -ldinput8 -lcomdlg32 -lwinpthread \
               -static
 GEN_SRC_DIR := $(LINUX_GEN)
 else ifeq ($(ANDROID),1)
@@ -94,7 +94,7 @@ APK_LIBS := $(BUILD)/apk/lib/arm64-v8a
 # -fsigned-char and -ffp-contract=off: compute exactly like the PC builds
 # (ARM's char is unsigned, and clang would otherwise fuse a*b+c in floats).
 SDL_CFLAGS := -I$(BUILD)/sdl/SDL3-$(SDL_VERSION)/include -fPIC -fsigned-char -ffp-contract=off -Wno-unknown-warning-option
-SDL_LIBS   := -shared -L$(APK_LIBS) -lSDL3 -llog -landroid -Wl,-Bsymbolic -Wl,-z,max-page-size=16384
+SDL_LIBS   := -shared -L$(APK_LIBS) -lSDL3 -llog -landroid -Wl,--no-undefined -Wl,-Bsymbolic -Wl,-z,max-page-size=16384
 GEN_SRC_DIR := $(LINUX_GEN)
 else
 BUILD    := build-JVPPBPort
@@ -108,7 +108,7 @@ endif
 SDL_TAR  := $(BUILD)/sdl/SDL3-$(SDL_VERSION).tar.gz
 SDL_SRC  := $(BUILD)/sdl/SDL3-$(SDL_VERSION)
 
-CPPFLAGS := -std=gnu11 -DJVPPBPORT -iquote include -I JVPPBPort/include $(SDL_CFLAGS)
+CPPFLAGS := -std=gnu11 -DJVPPBPORT -iquote include -I JVPPBPort/include -I JVPPBPort/rcheevos/include -DRC_STATIC $(SDL_CFLAGS)
 CFLAGS   := -O2 -g -ffunction-sections -fno-strict-aliasing -fwrapv -fcommon -fno-aggressive-loop-optimizations \
             -Wno-incompatible-pointer-types -Wno-int-conversion \
             -Wno-implicit-function-declaration -Wno-return-mismatch \
@@ -132,6 +132,7 @@ CFLAGS   += -ffile-prefix-map=$(CURDIR)=.
 ifeq ($(ANDROID),1)
 # The NDK lives in the home folder, so its header paths would name the user too.
 CFLAGS   += -ffile-prefix-map=$(abspath $(NDK))=ndk
+RC_PREFIX_MAP := -ffile-prefix-map=$(abspath $(NDK))=ndk
 endif
 
 # Game sources from pret, minus the ones the port replaces.
@@ -139,13 +140,17 @@ GAME_EXCLUDE := src/agb_sram.c
 GAME_SRCS := $(filter-out $(GAME_EXCLUDE),$(wildcard src/*.c))
 PORT_SRCS := $(wildcard JVPPBPort/src/*.c)
 DATA_OBJS := $(addprefix build/pokepinballrs/data/,rom_1.o rom_2.o sound_data.o sound_data_2.o)
-GEN_NAMES := rom_1.s rom_2.s sound_data.s sound_data_2.s rom_fixups.s ram_syms.s ram_aliases.c wrap_rows.c
+GEN_NAMES := rom_1.s rom_2.s sound_data.s sound_data_2.s rom_fixups.s ram_syms.s ram_aliases.c ram_map.c wrap_rows.c
 GEN_SRCS  := $(addprefix $(GEN_SRC_DIR)/,$(GEN_NAMES))
 
 GAME_OBJS := $(patsubst src/%.c,$(BUILD)/game/%.o,$(GAME_SRCS))
 PORT_OBJS := $(patsubst JVPPBPort/src/%.c,$(BUILD)/port/%.o,$(PORT_SRCS))
 GEN_OBJS  := $(addprefix $(BUILD)/gen/,$(patsubst %.c,%.o,$(GEN_NAMES:.s=.o)))
-LINK_OBJS := $(GAME_OBJS) $(PORT_OBJS) $(GEN_OBJS)
+# RetroAchievements' library (a copy, see its README.md).
+RC_DIR    := JVPPBPort/rcheevos
+RC_SRCS   := $(wildcard $(RC_DIR)/src/*.c $(RC_DIR)/src/*/*.c)
+RC_OBJS   := $(patsubst $(RC_DIR)/src/%.c,$(BUILD)/rcheevos/%.o,$(RC_SRCS))
+LINK_OBJS := $(GAME_OBJS) $(PORT_OBJS) $(GEN_OBJS) $(RC_OBJS)
 
 .PHONY: all objs clean
 all: $(TARGET)
@@ -256,15 +261,19 @@ ifeq ($(RELEASE),1)
 VERSION_CODE := $(RELEASE_CODE)
 VERSION_NAME := $(PORT_VER)
 DEBUG_MODE   :=
+APP_MODE     :=
 else
 APK_BUILD    := $(shell echo $$(( $$(cat JVPPBPort/tools/apk_version.txt 2>/dev/null || echo 0) + 1 )))
 VERSION_CODE := $(shell echo $$(( $(RELEASE_CODE) + $(APK_BUILD) )))
 VERSION_NAME := $(PORT_VER)-test.$(APK_BUILD)
 DEBUG_MODE   := --debug-mode
+# Test builds are an app of their own (own data folder and save), so they sit
+# next to the public version on a phone instead of replacing it.
+APP_MODE     := --rename-manifest-package com.jvppbport.test
 endif
 # Rewritten only when the version or release mode changes, so the .apk is
 # repacked then.
-APK_MODE := $(VERSION_CODE) $(VERSION_NAME) $(DEBUG_MODE)
+APK_MODE := $(VERSION_CODE) $(VERSION_NAME) $(DEBUG_MODE) $(APP_MODE)
 $(BUILD)/apkmode.txt: FORCE
 	@mkdir -p $(dir $@)
 	@echo '$(APK_MODE)' | cmp -s - $@ || echo '$(APK_MODE)' > $@
@@ -274,9 +283,12 @@ $(BUILD)/unsigned.apk: $(BUILD)/apkmode.txt JVPPBPort/android/AndroidManifest.xm
                        JVPPBPort/tools/apkadd.py \
                        | $(BUILD_TOOLS)/aapt2
 	rm -rf $(BUILD)/res && mkdir -p $(BUILD)/res
-	$(BUILD_TOOLS)/aapt2 compile --dir JVPPBPort/android/res -o $(BUILD)/res/port.zip
+	rm -rf $(BUILD)/portres && cp -r JVPPBPort/android/res $(BUILD)/portres
+	$(if $(APP_MODE),sed -i 's/>JVPPBPort</>JVPPBPort TEST</' $(BUILD)/portres/values/strings.xml)
+	$(if $(APP_MODE),sed -i 's/\(name="icon_background">\)[^<]*/\1#7A3FB0/' $(BUILD)/portres/values/*.xml)
+	$(BUILD_TOOLS)/aapt2 compile --dir $(BUILD)/portres -o $(BUILD)/res/port.zip
 	$(BUILD_TOOLS)/aapt2 compile --dir $(BUILD)/iconres -o $(BUILD)/res/icons.zip
-	$(BUILD_TOOLS)/aapt2 link -o $(BUILD)/resources.apk -I $(ANDROID_JAR) --manifest JVPPBPort/android/AndroidManifest.xml $(DEBUG_MODE) \
+	$(BUILD_TOOLS)/aapt2 link -o $(BUILD)/resources.apk -I $(ANDROID_JAR) --manifest JVPPBPort/android/AndroidManifest.xml $(DEBUG_MODE) $(APP_MODE) \
 	    --min-sdk-version $(MIN_SDK) --target-sdk-version $(TARGET_SDK) \
 	    --version-code $(VERSION_CODE) --version-name "$(VERSION_NAME)" \
 	    $(BUILD)/res/port.zip $(BUILD)/res/icons.zip
@@ -302,9 +314,9 @@ ifneq ($(PREGEN),1)
 $(filter-out $(BUILD)/gen/ram_% $(BUILD)/gen/wrap_rows.c,$(GEN_SRCS)) &: $(DATA_OBJS) pokepinballrs.gba pokepinballrs.elf JVPPBPort/tools/data2c.py JVPPBPort/tools/elf32.py
 	python3 JVPPBPort/tools/data2c.py $(BUILD)/gen $(DATA_OBJS)
 
-$(BUILD)/gen/ram_syms.s $(BUILD)/gen/ram_aliases.c &: sym_ewram.txt sym_bss.txt sym_common.txt ld_script.txt include/main.h JVPPBPort/tools/syms2s.py
+$(BUILD)/gen/ram_syms.s $(BUILD)/gen/ram_aliases.c $(BUILD)/gen/ram_map.c &: sym_ewram.txt sym_bss.txt sym_common.txt ld_script.txt include/main.h JVPPBPort/tools/syms2s.py
 	@mkdir -p $(BUILD)/gen
-	python3 JVPPBPort/tools/syms2s.py $(BUILD)/gen/ram_syms.s $(BUILD)/gen/ram_aliases.c
+	python3 JVPPBPort/tools/syms2s.py $(BUILD)/gen/ram_syms.s $(BUILD)/gen/ram_aliases.c $(BUILD)/gen/ram_map.c
 
 $(BUILD)/gen/wrap_rows.c: data/rom_2.s JVPPBPort/tools/wraprows.py
 	@mkdir -p $(BUILD)/gen
@@ -369,13 +381,21 @@ $(BUILD)/game/%.o: src/%.c JVPPBPort/tools/portrewrite.py
 	python3 JVPPBPort/tools/portrewrite.py $*.c $(BUILD)/game/$*.pp0.c $(BUILD)/game/$*.pp.c
 	$(CC) $(CFLAGS) $(CPPFLAGS) -c -x c $(BUILD)/game/$*.pp.c -o $@
 
+$(BUILD)/rcheevos/%.o: $(RC_DIR)/src/%.c
+	@mkdir -p $(dir $@)
+	$(CC) -O2 -g -ffunction-sections -ffile-prefix-map=$(CURDIR)=. $(RC_PREFIX_MAP) -std=gnu11 $(SDL_CFLAGS) -DRC_DISABLE_LUA -DRC_STATIC \
+	    -I $(RC_DIR)/include -I $(RC_DIR)/src -c $< -o $@
+
 $(BUILD)/port/%.o: JVPPBPort/src/%.c
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $(CPPFLAGS) -MMD -MP -c $< -o $@
 
+# The drawing loops become vector code with -O3 (everything else stays -O2).
+$(BUILD)/port/ppu.o $(BUILD)/port/touch.o $(BUILD)/port/lcd.o: CFLAGS += -O3
+
 # Rebuild everything when the build settings change, and each file when a
 # header it uses changes.
-$(GAME_OBJS) $(PORT_OBJS) $(GEN_OBJS): JVPPBPort/Makefile
+$(GAME_OBJS) $(PORT_OBJS) $(GEN_OBJS) $(RC_OBJS): JVPPBPort/Makefile
 -include $(GAME_OBJS:.o=.d) $(PORT_OBJS:.o=.d)
 
 clean:

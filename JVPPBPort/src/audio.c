@@ -518,6 +518,65 @@ static void CloseWav(void)
         WriteWavHeader();
 }
 
+// Android normally requests low latency, as in 0.5.0. Some phones
+// revoke that stream after opening. Let the player try a standard stream.
+static int sLowLatency = -1;
+static int sAudioFast;
+
+int PortLowLatency(void)
+{
+    if (sLowLatency < 0)
+        sLowLatency = PortSettingGetInt("Sound", "LowLatency", 1) != 0;
+    return sLowLatency;
+}
+
+static int OpenPlayback(void)
+{
+    SDL_AudioSpec spec = {SDL_AUDIO_S16, 2, OUTPUT_RATE};
+
+    if (PortTouchEnabled())
+    {
+        SDL_SetHint(SDL_HINT_ANDROID_LOW_LATENCY_AUDIO, PortLowLatency() ? "1" : "0");
+        fprintf(stderr, "JVPPBPort: requesting %s audio\n", PortLowLatency() ? "low latency" : "standard");
+    }
+    if (!(SDL_WasInit(SDL_INIT_AUDIO) & SDL_INIT_AUDIO) && !SDL_InitSubSystem(SDL_INIT_AUDIO))
+        goto failed;
+    SDL_SetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, "512");
+    sStream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, NULL, NULL);
+    if (!sStream || !SDL_ResumeAudioStreamDevice(sStream))
+        goto failed;
+    sQueueAudio = !sAudioFast;
+    return 1;
+
+failed:
+    fprintf(stderr, "JVPPBPort: no sound (%s)\n", SDL_GetError());
+    SDL_DestroyAudioStream(sStream);
+    sStream = NULL;
+    sQueueAudio = FALSE;
+    return 0;
+}
+
+void PortToggleLowLatency(void)
+{
+    // SDL reads the hint when opening the device. Closing the old stream
+    // first releases the device, so switching modes needs no app restart.
+    sLowLatency = !PortLowLatency();
+    if (!getenv("JVPPBPORT_MUTE"))
+    {
+        SDL_DestroyAudioStream(sStream);
+        sStream = NULL;
+        sQueueAudio = FALSE;
+        if (!OpenPlayback())
+        {
+            sLowLatency = !sLowLatency;
+            OpenPlayback();
+            return;
+        }
+    }
+    PortSettingSetInt("Sound", "LowLatency", sLowLatency);
+    PortSettingsSave();
+}
+
 void PortAudioInit(bool8 fast)
 {
     const char *wav = getenv("JVPPBPORT_WAV");
@@ -533,23 +592,9 @@ void PortAudioInit(bool8 fast)
     }
     if (getenv("JVPPBPORT_PCMDUMP"))
         sPcmDump = fopen(getenv("JVPPBPORT_PCMDUMP"), "wb");
-    if (getenv("JVPPBPORT_MUTE") || !SDL_InitSubSystem(SDL_INIT_AUDIO))
-        return;
-    {
-        SDL_AudioSpec spec = {SDL_AUDIO_S16, 2, OUTPUT_RATE};
-
-        // Small device buffers (SDL2's 512 samples), for low latency.
-        SDL_SetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, "512");
-        sStream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, NULL, NULL);
-        if (!sStream)
-        {
-            fprintf(stderr, "JVPPBPort: no sound (%s)\n", SDL_GetError());
-            return;
-        }
-        SDL_ResumeAudioStreamDevice(sStream);
-        // Fast-forward makes frames faster than real time; don't pile them up.
-        sQueueAudio = !fast;
-    }
+    sAudioFast = fast;
+    if (!getenv("JVPPBPORT_MUTE"))
+        OpenPlayback();
 }
 
 static s16 FinishSample(float v, float *dcIn, float *dcOut)

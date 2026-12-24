@@ -1,6 +1,4 @@
-# JVPPBPort IOS (Jonnisvibes PPB Port ported to IOS using ai)
-
-## Original Port for Windows and Android: https://github.com/jonnisvibes/jvppbport
+# JVPPBPort (Jonnisvibes PPB Port)
 
 A full-table static view port of *Pokémon Pinball: Ruby & Sapphire* (Game Boy
 Advance) for **Windows**, **Android** and **iOS** (iPhone and iPad), built on the
@@ -16,26 +14,29 @@ The program takes what it needs from the ROM and keeps it in its data folder.
 Fan project, not affiliated with or endorsed by Nintendo, Creatures, GAME FREAK
 or The Pokémon Company.
 
-> **New in 0.4.0:** music and sound effects volume in Options, support for
-> the new Steam Controller (2026), and the pause menu's SAVE / CANCEL now
-> answer taps and clicks during every animation. See
-> [CHANGELOG.md](CHANGELOG.md) for everything.
+> **New in 0.6.0** — a sharp bilinear filter for smoother motion at FILL,
+> automatic and manual sizing for dual-screen Android handhelds, and an
+> audio option for phones that lose sound after startup.
+> See [CHANGELOG.md](CHANGELOG.md) for everything.
 
 ## Features
 
 * The whole table on one tall screen, with no camera movement.
+* Or a camera view that follows the ball, for square and wide screens.
+* [RetroAchievements](#retroachievements) in casual mode.
+* Android handhelds with two screens can use both (experimental).
 * Bonus stages shown in full (or as on the GBA, if you prefer).
 * Plays 1:1 with the original: the game's code is functionally the same as the
   original's, and the ball physics and sound match the GBA frame for frame
   (checked against mGBA) at SLOW and NORMAL speed.
 * Windows: keyboard, mouse and game controllers (including the 2026 Steam
-  Controller, untested), all keys configurable in Options.
+  Controller), all keys configurable in Options.
 * Android and iOS: the same on-screen flipper buttons or touch zones, swipe
   to tilt, and controller support.
 * Rumble on controllers (and the phone's vibration or Taptic Engine on Android
   and iOS) through the game's own Game Boy Player rumble (Options → RUMBLE).
 * Music and sound effects volume, each from off to 10 (Options → SOUND).
-* Optional LCD / GBA screen filters, whole-number scaling and, on Windows, Tate
+* Optional SHARP, LCD and GBA filters, whole-number scaling and, on Windows, Tate
   mode for a monitor turned on its side (Options → SCREEN).
 * Saves are real GBA saves: your save works in an emulator and the other way round.
 * A new **FAST** ball speed for a new challenge, next to SLOW and NORMAL in
@@ -68,8 +69,9 @@ Linux: build it from source, see [docs/BUILDING.md](docs/BUILDING.md)
 ## Getting started (Android)
 
 > **The Android version is an experimental public playtest.** It has only been
-> tested on a handful of Samsung devices running Android 16 and 17. If something doesn't work or
-> looks wrong on your device, please
+> tested on a handful of Samsung devices running Android 16 and 17, and on a
+> Retroid Pocket Duo Lite. If something doesn't work or looks wrong on your
+> device, please
 > [open an issue](../../issues) and say which device and Android version you
 > have (see [Reporting bugs](#reporting-bugs)).
 
@@ -122,12 +124,13 @@ Simulator). For a device, choose your Team under Signing & Capabilities. See
 On iOS the app is portrait only and keeps the table, menus and buttons clear
 of the notch, Dynamic Island and home indicator. If you leave the app, the
 game in progress is saved and paused; sound stops while the app is away.
+RetroAchievements, the sharp filter and the Options pages work on iOS too.
 
 ## Default controls (Windows)
 
-Every key below can be changed in Options (PINBALL KEYS for in game, and MENU
-KEYS for navigating menus, each with a KEYS tab for the keyboard and a PAD tab
-for controllers).
+Every key below can be changed in Options → CONTROLS. There's a PINBALL box for
+in game and a MENU box for the menus, each with a KEYS tab for the keyboard and
+a PAD tab for controllers: press Left or Right on the tabs to switch.
 
 |Pinball|Keyboard|Controller|
 |-|-|-|
@@ -168,7 +171,7 @@ snapshot (see [Reporting bugs](#reporting-bugs)).
 letters (the Pokédex list can also be dragged). Use the **BACK** button in the
 top-left corner (or on Android, the phone's Back).
 
-**Options → PINBALL KEYS → TOUCH** picks the on-screen layout:
+**Options → CONTROLS → PINBALL KEYS → TOUCH** picks the on-screen layout:
 
 * **BUTTONS** (default): the flipper buttons and pause button under the table.
 * **PLAIN**: the same buttons without the flipper pictures.
@@ -177,6 +180,12 @@ top-left corner (or on Android, the phone's Back).
   tilt. Pause is the small button in the top-right corner.
 * **OFF**: no on-screen controls, for playing with a controller or keyboard.
   Taps still work the menus and prompts.
+
+On Android, **Options → SOUND → LOW LATENCY** is ON by default, as in 0.5.0.
+If your phone goes silent soon after launch, try OFF to request a standard
+audio stream. Sound may pause briefly while switching. If you hear gaps or
+extra delay with Bluetooth earbuds, try ON again. This setting only changes
+the game's audio request. Your earbuds have their own settings.
 
 **Controllers and keyboards** work on Android and iOS too, with the same
 defaults as on Windows; change them in Options (the PAD tab is shown first on
@@ -191,13 +200,51 @@ same size and the cabinet and menus get more room around it.
 
 Options → SCREEN has:
 
+* **VIEW**: WHOLE shows the whole table; CAMERA fills the width of the screen
+  and follows the ball. CAMERA is the default on Android devices with a square
+  or wide screen.
+* **DUAL SCREEN** (Android devices with two screens, experimental): OFF
+  (default), SPLIT (the table runs across both screens) or SCORE (the score
+  and big flipper buttons on the other screen). **SWAP** changes the two
+  screens over.
+* **PRESET** (SPLIT only) matches the table width across both screens.
+  **AUTO** is the default. Check **DETECTED** to see which preset it chose.
+  ESTIMATED means the game used the screen sizes and pixel densities
+  Android reported. FALLBACK keeps the previous layout when those numbers
+  are missing or unreliable.
+* If AUTO gets it wrong, select AYN THOR, DUO or DUO LITE (Retroid Pocket),
+  RG DDS or RG DS (Anbernic), or POCKET DS (AYANEO). The Duo and Duo Lite
+  have different lower screen sizes despite sharing the same resolution.
+* **MANUAL** unlocks the following adjustments. **BASE** starts with the
+  last preset you confirmed. You can change it here. Switching away from
+  MANUAL and back restores your saved adjustments.
+  * **TOP SIZE** and **BOTTOM SIZE** range from 70% to 100%. Lower the
+    wider half until the side walls line up. The settings follow the table
+    halves when you use SWAP.
+  * **HINGE GAP** hides a strip of the table behind the hinge so ramps and
+    walls line up. OFF shows the entire table.
+  * **RESET TO BASE** restores both sizes to 100% and the gap to 24.
+    Choose **CONFIRM CHANGES** to save.
+* If you already customized the hinge gap or table size, the game starts
+  in MANUAL to keep those adjustments.
+* **ROTATION** (Android): PORTRAIT or LANDSCAPE.
 * **FULLSCREEN** (Windows): the same as Alt+Enter or F11.
 * **TATE MODE** (Windows): for a monitor stood on its side, with Windows left
   in landscape. ON = the monitor turned clockwise, REVERSE = turned the other
   way. The picture is turned so it fills the monitor.
-* **FILTER**: OFF, LCD (the screen's pixel grid) or GBA (the grid plus the
-  GBA screen's colors). Filters look best at SNAP FILL or 2X and above.
-* **SCALE**: FILL, SNAP FILL or a whole number (1X, 2X, …).
+* **FILTER** defaults to OFF. Try **SHARP** (sharp bilinear) if pixels look
+  uneven or shimmer as the ball moves at FILL. It smooths the edges between
+  pixels and keeps the original colors. LCD adds a pixel grid and GBA adds
+  the original screen's colors to that grid. LCD and GBA look best at
+  SNAP FILL or 2X and above. On the main screen, LCD and GBA already
+  use sharp bilinear scaling at fractional sizes when the grid is active.
+  If the grid looks striped, try SNAP FILL or switch to SHARP.
+* **FILTER ON** (Android devices with two screens): BOTH (default) or MAIN, the
+  main screen only. With a filter on both screens, the second one may run
+  below full speed on slower devices: try MAIN then, or no filter.
+* **SCALE**: FILL, SNAP FILL or a whole number (1X, 2X, …). With DUAL SCREEN
+  on SPLIT, choose FILL or SNAP FILL. Matching the widths or
+  adjusting either size can give a fractional scale even at SNAP FILL.
 * **BONUS STAGE**: FULL (default) shows each bonus stage in full; ORIGINAL
   shows the GBA's window onto it, which scrolls a little. The ball plays the
   same either way.
@@ -230,6 +277,37 @@ launcher. Expect the odd glitch, and please
 happened. FAST only exists in this port: if you load your save in an
 emulator, it won't play at FAST there.
 
+## RetroAchievements
+
+With a free account from [retroachievements.org](https://retroachievements.org)
+you can earn the game's retroachievements from this port
+([casual mode only](https://retroachievements.org/forums/topic/38675), hardcore
+mode isn't available in ports). Log in under Options → TROPHIES.
+
+While achievements are on, bonus stages are shown as on the GBA and the FAST
+ball speed isn't offered, so the game is the one the achievements were made
+for. Turn them off on the same page and your own choices come back. A game you
+saved at FAST continues at FAST, without achievements.
+
+**Playing offline:** if you start the game without a connection, you don't earn
+achievements until it's connected. That's
+[RetroAchievements' rule](https://docs.retroachievements.org/general/faq.html#can-i-earn-achievements-offline):
+you must be online when you start playing. If you start online and lose the
+connection later, what you earn is saved, even if you close the game. It's sent
+when the connection comes back, or the next time you start the game with one.
+Do that within 14 days: RetroAchievements can't give older unlocks their right
+date.
+
+**Privacy:** nothing is sent until you log in. After that the program talks
+only to retroachievements.org, always encrypted, and sends your user name,
+which game it is, the achievements you earn, every few minutes a short line
+about what you're doing in the game (shown on your profile there), and the
+program's name and version with your system's. Your password is used once to
+log in and never saved. What's saved is a log-in token, in `jvppbport.ini`:
+don't share that file while you're logged in. **LOG OUT** deletes the token.
+In portable mode the file is next to the `.exe`, so whoever has the USB stick
+has the token.
+
 ## Super-rare Pokémon and the e-Reader exclusives
 
 The game has six super-rare Pokémon that can turn up in Catch 'Em mode:
@@ -259,7 +337,7 @@ It wasn't given out: the cards were laminated and chained to the in-store
 kiosks, so players scanned them there. Everyone else needed a Pokédex link
 (over a Game Link Cable) with someone who already had them.
 
-**Options → E-READER → UNLOCK E-READER EXCLUSIVES** does what that link did:
+**Options → EXTRAS → UNLOCK E-READER EXCLUSIVES** does what that link did:
 it marks the four as shared in your Pokédex, so they can appear by the rules
 above. **LOCK** takes the marks away again (any you've already caught stay
 caught). Latios and Latias need no unlock.
@@ -288,7 +366,8 @@ iPhone** (or **On My iPad**) → **JVPPBPort**. You can copy saves and logs out
 from there, and put files in.
 
 * `jvppbport.sav`: your save (a GBA save file, works in emulators).
-* `jvppbport.ini`: the port's settings (keys, screen, window).
+* `jvppbport.ini`: the port's settings (keys, screen, window), and your
+  RetroAchievements log-in token if you're logged in (don't share it then).
 * `gamedata.bin`, `tables.bin`: taken from your ROM at the first start. They
   contain game data: don't share them.
 * `jvppbport.log`: messages and crash reports.
@@ -334,19 +413,13 @@ snapshot in the data folder: `bug_<number>.bmp` (a screenshot), `.txt` and
 `.bin` (the game's state at that moment, with no game data in it). Put the
 three files in a zip and attach it along with `jvppbport.log`.
 
-## Planned
-
-* More support for squarer screens (such as 4:3 monitors and Android
-  handhelds) via an expanded dynamic camera view mode: more of the table than
-  the GBA showed, following the ball.
-
 ## How this was made
 
-This port was written with AI. The platform layer (the software renderer,
-sound, input, touch controls, the whole-table view, the redrawn menus, the
-ROM setup) and the small, clearly marked changes to the game code were
-written by Claude, Anthropic's AI model, using Claude Code, directed and
-playtested by [jonnisvibes](https://github.com/jonnisvibes).
+[jonnisvibes](https://github.com/jonnisvibes) directs and playtests this
+port. Through 0.5.0, Anthropic's Claude wrote the platform layer and the
+marked changes to the game code using Claude Code. Starting with 0.6.0,
+development continues with OpenAI's Codex. This includes the port's
+rendering, sound, input, menus and ROM setup.
 
 The game code itself (`src/`, `include/`) is the work of the people of
 [pret](https://github.com/pret/pokepinballrs), who decompiled the game by
@@ -358,6 +431,8 @@ don't take questions about this port to them.
 * [pret/pokepinballrs](https://github.com/pret/pokepinballrs): the
   decompilation this port is built on.
 * [SDL3](https://www.libsdl.org/): window, input, sound and controllers.
+* [rcheevos](https://github.com/RetroAchievements/rcheevos) by
+  RetroAchievements: the achievements.
 * [stb_image](https://github.com/nothings/stb) by Sean Barrett: reads the
   wallpaper picture (Windows).
 * Pokefan531: the measured GBA screen colors used by the GBA filter.

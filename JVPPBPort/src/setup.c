@@ -147,6 +147,7 @@ static void Show(int preparing)
     Draw(preparing);
     if (gPortStaticView)
     {
+        PortViewMenu(W, H);
         PortPresent(sCanvas, W, H);
         return;
     }
@@ -154,6 +155,7 @@ static void Show(int preparing)
     for (y = 0; y < h; y++)
         for (x = 0; x < w; x++)
             small[y * w + x] = sCanvas[(y * H / h) * W + x * W / w];
+    PortViewMenu(w, h);
     PortPresent(small, w, h);
 }
 

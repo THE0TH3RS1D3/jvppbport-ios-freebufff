@@ -8,6 +8,10 @@
 //                              the copy once it has been read.
 //   PortIosVibrate(on)         the game's rumble motor on the phone: pulses
 //                              the Taptic Engine while on (pad.c).
+//   PortIosHttpRequest(...)    an https request for RetroAchievements
+//                              (http.c), through NSURLSession. No redirects
+//                              are followed; the system checks the server's
+//                              certificate.
 //
 // The SDL window, input and life cycle live in SDL3's UIKit backend and
 // platform.c; the game itself is the same C code as the other systems.
@@ -17,6 +21,7 @@
 #import <dispatch/dispatch.h>
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "jvppbport.h"
@@ -166,4 +171,111 @@ void PortIosVibrate(int on)
         sHapticTimer = nil;
         sHaptic = nil;
     }
+}
+
+// ---- RetroAchievements HTTP ----
+// Only http.c calls this, after checking that the address is https:// and
+// retroachievements.org. Redirects are refused (the request goes no further);
+// NSURLSession checks the server's certificate itself.
+
+@interface JVPPBPortHttpDelegate : NSObject <NSURLSessionDelegate, NSURLSessionTaskDelegate>
+@end
+
+@implementation JVPPBPortHttpDelegate
+
+- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task
+    willPerformHTTPRedirection:(NSHTTPURLResponse *)response newRequest:(NSURLRequest *)request
+    completionHandler:(void (^)(NSURLRequest *))completionHandler
+{
+    (void)session;
+    (void)task;
+    (void)response;
+    (void)request;
+    completionHandler(nil);
+}
+
+@end
+
+int PortIosHttpRequest(const char *url, const char *post, const char *type, const char *agent, int timeoutMs,
+                       int *status, char **body, size_t *length)
+{
+    NSString *urlString;
+    NSURL *u;
+    NSMutableURLRequest *request;
+    BOOL hasBody;
+    NSURLSessionConfiguration *config;
+    JVPPBPortHttpDelegate *delegate;
+    NSURLSession *session;
+    dispatch_semaphore_t done;
+    __block NSData *reply;
+    __block NSInteger code;
+    NSURLSessionDataTask *task;
+    long waited;
+    size_t n;
+    char *copy = NULL;
+
+    if (!url || !status || !body || !length)
+        return 0;
+    *status = 0;
+    *body = NULL;
+    *length = 0;
+    urlString = [NSString stringWithUTF8String:url];
+    u = urlString ? [NSURL URLWithString:urlString] : nil;
+    if (!u || ![[u scheme] isEqualToString:@"https"])
+        return 0;
+    request = [NSMutableURLRequest requestWithURL:u
+        cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:(NSTimeInterval)timeoutMs / 1000.0];
+    hasBody = post && post[0];
+    request.HTTPMethod = hasBody ? @"POST" : @"GET";
+    if (agent)
+        [request setValue:[NSString stringWithUTF8String:agent] forHTTPHeaderField:@"User-Agent"];
+    if (hasBody)
+    {
+        request.HTTPBody = [NSData dataWithBytes:post length:strlen(post)];
+        [request setValue:[NSString stringWithUTF8String:(type ? type : "application/x-www-form-urlencoded")]
+       forHTTPHeaderField:@"Content-Type"];
+    }
+    config = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+    config.timeoutIntervalForRequest = (NSTimeInterval)timeoutMs / 1000.0;
+    config.timeoutIntervalForResource = (NSTimeInterval)timeoutMs / 1000.0;
+    config.HTTPShouldSetCookies = NO;
+    config.HTTPCookieAcceptPolicy = NSHTTPCookieAcceptPolicyNever;
+    delegate = [[JVPPBPortHttpDelegate alloc] init];
+    session = [NSURLSession sessionWithConfiguration:config delegate:delegate delegateQueue:nil];
+    done = dispatch_semaphore_create(0);
+    reply = nil;
+    code = 0;
+    task = [session dataTaskWithRequest:request
+        completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+            (void)error;
+            if ([response isKindOfClass:[NSHTTPURLResponse class]])
+                code = ((NSHTTPURLResponse *)response).statusCode;
+            if (code != 0 && data)
+                reply = data;
+            dispatch_semaphore_signal(done);
+        }];
+    [task resume];
+    waited = dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(timeoutMs + 1000) * NSEC_PER_MSEC));
+    if (waited != 0)
+    {
+        [task cancel];
+        [session invalidateAndCancel];
+        return 0;
+    }
+    (void)delegate;
+    [session finishTasksAndInvalidate];
+    if (code == 0)
+        return 0;
+    n = reply ? reply.length : 0;
+    if (n > 0)
+    {
+        copy = malloc(n);
+        if (!copy)
+            return 0;
+        memcpy(copy, reply.bytes, n);
+    }
+    *status = (int)code;
+    *body = copy;
+    *length = n;
+    return 1;
 }

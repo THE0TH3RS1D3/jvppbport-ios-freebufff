@@ -32,6 +32,8 @@ void PortAudioRestartDma(void);
 // Volume (audio.c): levels 0 (off) to PORT_VOLUME_MAX, kept in the .ini.
 #define PORT_VOLUME_MAX 10
 #define PORT_VOLUME_GAIN_ONE (PORT_VOLUME_MAX * PORT_VOLUME_MAX)
+int PortLowLatency(void);
+void PortToggleLowLatency(void);
 int PortMusicVolume(void);
 int PortEffectsVolume(void);
 void PortSetMusicVolume(int level);
@@ -216,7 +218,7 @@ void PortDexScrollTo(int position, int selected);  // pokedex.c
 // The canvas: 256x448 in a game (and on the PC); menus and other screens
 // get the menu size, which on a touch screen is the screen's own shape
 // (touch.c sets it), so they fill it (layouts.c spreads them out).
-#define PORT_MENU_MAX_W 640
+#define PORT_MENU_MAX_W 1100  // (a 21:9 screen held sideways)
 #define PORT_MENU_MAX_H 1280
 void PortSetMenuSize(int w, int h);
 void PortMenuSize(int *w, int *h);
@@ -228,6 +230,65 @@ void PortRenderEnd(void);
 int PortScreenToCanvas(int x, int y, int *cx, int *cy);
 int PortCanvasToScreen(int cx, int cy, int *x, int *y);
 uint32_t PortFadeColor(uint32_t argb);
+
+// view.c: the part of the canvas each screen shows (see there).
+struct PortRect
+{
+    int x, y, w, h;
+};
+enum { PORT_VIEW_WHOLE, PORT_VIEW_CAMERA, PORT_VIEW_COUNT };
+enum { PORT_DUAL_OFF, PORT_DUAL_SPLIT, PORT_DUAL_SCORE, PORT_DUAL_COUNT };
+enum { PORT_SECOND_IDLE, PORT_SECOND_TABLE, PORT_SECOND_SCORE };
+int PortViewMode(void);
+void PortSetViewMode(int mode);
+int PortWideScreen(int w, int h);
+int PortTallMenus(void);
+int PortViewMatters(void);
+enum { PORT_ROTATION_UNSET, PORT_ROTATION_PORTRAIT, PORT_ROTATION_LANDSCAPE };
+int PortRotationChoice(void);  // UNSET: nothing chosen yet
+int PortRotation(void);        // never UNSET
+int PortSplitPreset(void);
+const char *PortPresetName(int preset);
+int PortPresetCount(void);
+enum { PORT_AUTO, PORT_THOR, PORT_DUO, PORT_LITE, PORT_DDS, PORT_DS, PORT_POCKET, PORT_MANUAL };
+struct PortCalibration { int base, top, bottom, gap; };
+#define PORT_DEFAULT_GAP 24
+struct PortCalibration PortCalibration(void);
+void PortSetSplitPreset(int preset, struct PortCalibration manual);
+const char *PortAutoName(void);
+float PortPresetScale(int second);
+#define PORT_TOP_MIN 70
+int PortTopSize(void);
+int PortBottomSize(void);
+int PortTouchPanelSize(void);
+#define PORT_GAP_STEP 8
+#define PORT_GAP_MAX 48
+#define PORT_SPLIT_MIN 180      // SPLIT: the fewest lines a screen shows (a GBA screen and a bit, for pop-ups)
+int PortHingeGap(void);        // SPLIT: table lines hidden between the screens
+void PortSetRotation(int mode);
+int PortTouchWide(void);                                // touch.c
+void PortTouchMenuSize(int lines, int *w, int *h);      // touch.c
+int PortSecondScreen(void);
+void PortSecondArea(int w, int h, float mainDpi, float secondDpi, int mainW, int mainH, const char *model);  // any thread
+void PortSecondApply(void);
+void PortSecondSize(int *w, int *h);
+int PortDualChoice(void);
+int PortDualMode(void);
+void PortSetDualMode(int mode);
+int PortSwapScreens(void);
+void PortSetSwapScreens(int on);
+void PortViewArea(int w, int h);
+void PortViewTable(int camera, int framed, int snap);
+void PortViewScene(int top, int bottom);
+void PortViewMenu(int w, int h);
+const struct PortRect *PortViewRect(void);
+int PortSecondView(struct PortRect *r);
+int PortPopupSpot(int answer);
+int PortHudFollows(int *top, int *bottom);
+int PortHudRowHidden(void);
+int PortSceneFramed(void);                      // staticview.c
+void PortBonusSceneLines(int *top, int *bottom);  // layouts.c
+const uint32_t *PortViewCrop(const uint32_t *canvas, int canvasW, int canvasH, const struct PortRect *r, int dx, int dy, uint32_t *out);  // platform.c
 
 // text.c: the port's own small font (see there).
 void PortDrawText(int x, int y, const char *s, uint32_t color);
@@ -294,7 +355,15 @@ void PortTouchRelayout(void);
 void PortTouchScaleRange(int *min, int *max);
 const uint32_t *PortTouchCompose(const uint32_t *canvas, int w, int h, int dx, int dy);
 void PortTouchCanvasRect(int *x, int *y, int *w, int *h);
+void PortTouchSecondCanvasRect(int *x, int *y, int *w, int *h);
 int PortTouchEvent(union SDL_Event *event);
+const uint32_t *PortTouchComposeSecond(int windowW, int windowH, const uint32_t *canvas, int w, int h, int *screenW, int *screenH);
+int PortTouchPanelHeight(int windowW, int windowH, int panelW);
+void PortSecondFinger(int what, int id, float x, float y);  // any thread
+// second.c: the second screen's picture (see there).
+void PortSecondPresent(const uint32_t *canvas, int w, int h);
+void PortSecondShot(uint32_t frame);
+const uint32_t *PortSecondPicture(int *w, int *h);
 int PortTouchFrame(void);
 int PortTouchActionHeld(int action);
 int PortTestBotAction(int action);
@@ -315,12 +384,77 @@ void PortAndroidVibrate(int on);
 void PortAndroidTestEnv(void);
 int PortAndroidPadVibrate(int on);
 void PortAndroidFinish(void);
+void PortAndroidRotate(int mode);  // PORT_ROTATION_*
+int PortAndroidCutoutTop(void);
+int PortCutoutLines(void);  // platform.c: lines of the shown picture the camera cutout covers
+void PortAndroidShowSecond(int on);
+#define PORT_LOGIN_TEXT 256
+void PortAndroidLogIn(const char *user, const char *message);  // opens the log-in window
+int PortAndroidLogInResult(char *user, char *password);        // 0 still open, 1 LOG IN, 2 closed
+struct PortLcdMask;
+void PortAndroidSecondPicture(const uint32_t *pixels, int w, int h, const struct PortLcdMask *mask);
+int PortTimingOn(void);             // the timing log (platform.c)
+void PortAndroidSecondTiming(void);  // its line for the second screen
+void PortAndroidSecondSurfaceSize(int *w, int *h);  // left alone if not known
+
+// retromem.c: a copy of the GBA's memory (see there).
+struct PinballGame;
+void PortPinballGameToGba(uint8_t *gba, const struct PinballGame *game);  // src/save_and_restore_game.c
+void PortSramPeek(uint32_t offset, uint8_t *out, uint32_t size);          // sram.c
+void PortRetroMemUpdate(void);
+uint32_t PortRetroMemRead(uint32_t address, uint8_t *buffer, uint32_t count);
+void PortRetroMemTest(uint32_t frame);
+
+// retrounsent.c: achievements the server doesn't have yet, kept on disk.
+void PortUnsentAdd(const char *user, unsigned id);
+void PortUnsentRemove(const char *user, unsigned id);
+unsigned PortUnsentGet(const char *user, int n, unsigned *ago);
+
+// http.c: the requests to RetroAchievements (see there).
+#define PORT_HTTP_REFUSED (-1)
+#define PORT_HTTP_NO_REPLY (-2)
+typedef void (*PortHttpDone)(int status, const char *body, size_t length, void *data);
+void PortHttpSend(const char *url, const char *post, const char *type, PortHttpDone done, void *data);
+void PortHttpPump(void);
+void PortHttpForget(void);
+void PortHttpFinish(int milliseconds);
+
+// retro.c: RetroAchievements (see there).
+const char *PortRetroLibrary(void);  // "rcheevos/12.5.0"
+void PortRetroStart(void);
+void PortRetroFrame(void);
+void PortRetroReset(void);
+void PortRetroDraw(uint32_t *canvas, int w, int h);
+void PortRetroLogIn(const char *user, const char *password);
+// retrologin.c: the log-in window (see there).
+void PortRetroLoginStart(void);
+void PortRetroLoginDone(const char *error);  // NULL: logged in
+void PortRetroLoginDraw(uint32_t *canvas, int w, int h);
+int PortRetroLoginEvent(const union SDL_Event *event);  // 1: taken
+void PortTextInput(int on);  // platform.c
+// text.c, pokedex.c
+void PortDrawPlainText(uint32_t *canvas, int width, int height, int x, int y, const char *s, uint32_t color);
+int PortPlainTextWidth(const char *s);
+const uint32_t *PortMonPictureFor(const char *text);  // src/pokedex.c
+int PortIsPortable(void);  // system.c: portable mode is in use
+int PortRetroOn(void);  // achievements are on for this game
+int PortRetroRows(void);
+const char *PortRetroNote(void);
+const char *PortRetroRowLabel(int i);
+const char *PortRetroRowValue(int i);  // NULL: no value between arrows
+int PortRetroRowChange(int i, int dir);
+int PortRetroLoginOpen(void);
+int PortRetroLoginInput(int newKeys);
 
 // JVPPBPort/ios/JVPPBPort-Bridging.m: the iOS app's UIKit side.
 void PortIosPickRom(void);
 void PortIosPickedFileDone(const char *path);
 void PortIosVibrate(int on);
 void PortIosPostDropFile(const char *path);  // platform.c: hand a picked file to the game as a drop event
+// https request for RetroAchievements (http.c): returns 1 with a status and
+// a malloc'd body when the server answered; 0 when there was no reply.
+int PortIosHttpRequest(const char *url, const char *post, const char *type, const char *agent, int timeoutMs,
+                       int *status, char **body, size_t *length);
 
 // pad.c: game controllers (see there). Their buttons, stick directions and
 // triggers are input.c's keys PORT_PAD_BASE + code.
@@ -360,11 +494,29 @@ enum
     PORT_LCD_OFF,
     PORT_LCD_GRID,
     PORT_LCD_GBA,
+    PORT_LCD_SHARP,
     PORT_LCD_COUNT
 };
 int PortLcdFilter(void);
+int PortLcdBoth(void);          // the second screen too
+void PortSetLcdBoth(int on);
+int PortLcdSecondFilter(void);
 void PortSetLcdFilter(int mode);
-const uint32_t *PortLcdProcess(const uint32_t *canvas, int w, int h);
+const uint32_t *PortLcdProcess(const uint32_t *canvas, int w, int h, int second, int still);
+// The second screen's: the cells' masks, and drawing with them.
+#define PORT_LCD_MASK_MAX 4096
+struct PortLcdMask
+{
+    int version;                        // changes with everything below
+    int on, sharp, outW, outH;                 // the screen's real pixels
+    int x0, y0, x1, y1;                 // the game's part of it
+    uint32_t cols[PORT_LCD_MASK_MAX];   // stripes and column gaps (ARGB)
+    uint8_t rows[PORT_LCD_MASK_MAX];    // row gaps
+    uint8_t add;
+};
+const struct PortLcdMask *PortLcdSecondMask(int w, int h, int outW, int outH, int gx, int gy, int gw, int gh);
+void PortLcdBlowUp(uint32_t *out, int outW, int outH, int stride, const uint32_t *picture, int w, int h,
+                   const struct PortLcdMask *m, int swap);
 struct SDL_Renderer;
 struct SDL_Texture;
 int PortLcdDraw(struct SDL_Renderer *renderer, struct SDL_Texture *picture, int w, int h, float x0, float y0, float scale,
@@ -382,6 +534,7 @@ void PortWallpaperDraw(struct SDL_Renderer *renderer, float px, float py, float 
 // N = N times).
 #define PORT_SCALE_SNAP (-1)
 int PortScaleMode(void);
+int PortLayoutScale(void);      // view.c: the one in use (SPLIT: FILL or SNAP FILL only)
 int PortScaleMin(void);
 int PortScaleMax(void);
 void PortSetScaleMode(int n);
@@ -403,6 +556,7 @@ void PortConfirmFrame(void);
 void PortConfirmButton(int which, int *x, int *y, int *w, int *h);
 void PortConfirmDraw(uint32_t *canvas);
 void PortSettingsHold(int hold);  // settings.c: while on, the file isn't written
+int PortBonusFullChoice(void);  // what's chosen (PortBonusFull: what's in use, retro.c)
 int PortBonusFull(void);        // layouts.c: Options -> SCREEN -> BONUS STAGE
 void PortSetBonusFull(int on);
 int PortBonusBallMaxY(void);    // layouts.c: lowest screen line for the bonus stage ball's sprite
@@ -428,6 +582,12 @@ void PortSetFullscreen(int on);
 // screenmenu.c: the port's boxes on the Options screen, PINBALL KEYS,
 // SCREEN and MENU KEYS (see there), from GBA screen line
 // PortOptionsPanelTop() on. Row r's text starts at line PortOptionsRowY(r).
+int PortOptionsPageCount(void);  // the page tabs (row 0)
+int PortOptionsPage(void);
+void PortOptionsSetPage(int page);
+int PortOptionsTabsHeight(void);
+int PortOptionsRowIsTabs(int row);
+const char *PortOptionsPageTab(int page, int *x, int *y, int *w, int *h);
 int PortPinballKeyRows(void);
 int PortScreenRows(void);
 int PortMenuKeyRows(void);
@@ -439,6 +599,7 @@ int PortOptionsBoxTabs(int b, const char *names[2], int textX[2], int *shown);
 void PortOptionsSelectTab(int b, int t);
 int PortOptionsPanelTop(void);
 int PortOptionsPanelHeight(void);
+int PortOptionsTallestPage(void);
 int PortOptionsRowY(int row);
 int PortOptionsRowHasArrows(int row);
 int PortOptionsRowSlider(int row);  // screenmenu.c: SOUND's level, or -1
@@ -489,6 +650,7 @@ void PortMenuKeyCaptureStart(int action);
 int PortKeyCapturing(void);
 void PortMenuKeysDefault(void);
 int PortPadTab(int menu);
+void PortOptionsOpened(void);
 void PortSetPadTab(int menu, int pad);
 int PortPlaying(void);
 

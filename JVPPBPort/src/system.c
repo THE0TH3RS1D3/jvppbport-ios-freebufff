@@ -54,6 +54,12 @@ static char sAssetDir[1024];
 static int sPortable;
 static char sPortableNote[1200];
 
+// 1: the data folder is the program's own folder (retrologin.c warns about it).
+int PortIsPortable(void)
+{
+    return sPortable;
+}
+
 // Set in a copy of the program made with fork() (Android's table pictures,
 // gamedata.c): it must leave with _exit, not exit, so it doesn't run the
 // app's own shutdown code. On iOS the hidden copy runs in this process

@@ -447,13 +447,14 @@ int PortBallSpeed(void)
 
     if (gMain_saveData.ballSpeed == BALL_SPEED_SLOW)
         return BALL_SPEED_SLOW;
-    return fast && strcmp(fast, "Fast") == 0 ? BALL_SPEED_FAST : BALL_SPEED_NORMAL;
+    return fast && strcmp(fast, "Fast") == 0 && !PortRetroOn() ? BALL_SPEED_FAST : BALL_SPEED_NORMAL;
 }
 
 void PortSetBallSpeed(int speed)
 {
     gMain_saveData.ballSpeed = speed == BALL_SPEED_SLOW ? BALL_SPEED_SLOW : BALL_SPEED_NORMAL;
-    PortSettingSet("Game", "BallSpeed", speed == BALL_SPEED_FAST ? "Fast" : NULL);
+    if (!PortRetroOn())  // (achievements: FAST isn't offered, but stays chosen for when they're off)
+        PortSettingSet("Game", "BallSpeed", speed == BALL_SPEED_FAST ? "Fast" : NULL);
     PortSettingsSave();
 }
 
@@ -461,11 +462,11 @@ void PortSetBallSpeed(int speed)
 int PortNextBallSpeed(int speed, int dir)
 {
     static const u8 order[] = {BALL_SPEED_SLOW, BALL_SPEED_NORMAL, BALL_SPEED_FAST};
-    int i;
+    int i, count = PortRetroOn() ? 2 : 3;  // achievements: no FAST
 
-    for (i = 0; i < 3 && order[i] != speed; i++)
+    for (i = 0; i < count && order[i] != speed; i++)
         ;
-    return order[(i + 3 + dir) % 3];
+    return order[(i + count + dir) % count];
 }
 
 // After the Ball Speed box's sprites are placed (Field Select, Bonus Field

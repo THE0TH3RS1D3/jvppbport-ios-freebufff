@@ -16,6 +16,8 @@
 # compiled as they are; the generated Linux assembly in JVPPBPort/gen is
 # translated to Mach-O assembly by machosyms.py. ram_syms.s is filtered
 # through winsyms.py first, leaving out the variables the C code defines.
+# RetroAchievements' library (JVPPBPort/rcheevos) and gen/ram_map.c are built
+# too, as in the other builds.
 # The output is libJVPPBPortCore.a with SDL's main entry point (platform.c's
 # main through <SDL3/SDL_main.h>); the Xcode project links it with SDL3.
 #
@@ -34,6 +36,7 @@ SDL_INC="$IOS_BUILD/sdl/include"
 PYTHON="${PYTHON:-python3}"
 GEN="JVPPBPort/gen"
 TOOLS="JVPPBPort/tools"
+RC_DIR="JVPPBPort/rcheevos"
 
 cd "$ROOT"
 
@@ -57,7 +60,7 @@ fi
 # Cache key: everything that goes into the library, the settings, this script.
 SRC_HASH=$(
     {
-        find src JVPPBPort/src JVPPBPort/include JVPPBPort/gen JVPPBPort/tools tools/preproc include \
+        find src JVPPBPort/src JVPPBPort/include JVPPBPort/gen JVPPBPort/rcheevos JVPPBPort/tools tools/preproc include \
             -type f \( -name '*.c' -o -name '*.h' -o -name '*.s' -o -name '*.py' -o -name '*.cpp' -o -name 'Makefile' \) -print
         echo charmap.txt
     } | LC_ALL=C sort | while IFS= read -r f; do shasum -a 1 "$f"; done | shasum -a 1 | awk '{print $1}'
@@ -80,11 +83,12 @@ WARN_FLAGS="-Wno-attributes -Wno-unknown-warning-option -Wno-incompatible-pointe
  -Wno-implicit-function-declaration -Wno-return-mismatch -Wno-builtin-declaration-mismatch \
  -Wno-int-to-pointer-cast -Wno-pointer-to-int-cast -Wno-deprecated-declarations"
 CFLAGS="-O2 -g -ffunction-sections -fno-strict-aliasing -fwrapv -fcommon -fsigned-char -ffp-contract=off $WARN_FLAGS"
-CPPFLAGS_PORT="-DJVPPBPORT -DJVPPBPORT_IOS=1 -iquote include -I JVPPBPort/include -I $SDL_INC"
+CPPFLAGS_PORT="-DJVPPBPORT -DJVPPBPORT_IOS=1 -iquote include -I JVPPBPort/include -I $RC_DIR/include -I $SDL_INC"
 GEN_ASM="rom_1 rom_2 sound_data sound_data_2 rom_fixups"
 
 game_srcs=$(ls src/*.c | grep -v '^src/agb_sram\.c$')
 port_srcs=$(ls JVPPBPort/src/*.c)
+rc_srcs=$(find "$RC_DIR/src" -name '*.c' | LC_ALL=C sort)
 
 for arch in $IOS_ARCHS; do
     if [ "$IOS_SDK" = "iphonesimulator" ]; then
@@ -96,6 +100,16 @@ for arch in $IOS_ARCHS; do
     mkdir -p "$OBJ/game" "$OBJ/port" "$OBJ/gen"
 
     echo "Compiling JVPPBPort core for $arch ($IOS_SDK)..."
+
+    # RetroAchievements' library: plain C, no Lua, as in JVPPBPort/Makefile.
+    for src in $rc_srcs; do
+        rel=${src#"$RC_DIR/src/"}
+        obj="$OBJ/rcheevos/${rel%.c}.o"
+        mkdir -p "$(dirname "$obj")"
+        "$CLANG" -O2 -g -ffunction-sections -fno-strict-aliasing -fwrapv -fsigned-char -ffp-contract=off \
+            -std=gnu11 -target "$TARGET" -isysroot "$SDK_PATH" -I "$SDL_INC" -I "$RC_DIR/include" -I "$RC_DIR/src" \
+            -DRC_DISABLE_LUA -DRC_STATIC -c "$src" -o "$obj"
+    done
 
     # Game C files: preprocess (pret's preproc and portrewrite.py), then compile.
     for src in $game_srcs; do
@@ -127,6 +141,9 @@ for arch in $IOS_ARCHS; do
         -c "$OBJ/gen/ram_aliases.c" -o "$OBJ/gen/ram_aliases.o"
     "$CLANG" $CFLAGS -target "$TARGET" -isysroot "$SDK_PATH" $CPPFLAGS_PORT -include jvppbport_layout.h \
         -c "$GEN/wrap_rows.c" -o "$OBJ/gen/wrap_rows.o"
+    # The GBA RAM variable map for RetroAchievements (retromem.c).
+    "$CLANG" $CFLAGS -target "$TARGET" -isysroot "$SDK_PATH" $CPPFLAGS_PORT -include jvppbport_layout.h \
+        -c "$GEN/ram_map.c" -o "$OBJ/gen/ram_map.o"
 
     # Generated data tables as Mach-O assembly (machosyms.py adds the leading
     # underscores of C symbols and translates the section directives).

@@ -167,10 +167,11 @@ static u8 sIgnore[NUM_CODES];    // held when a key was set: no menu action unti
 // PAD tab (sPadTab[menu]): which one shows (and is set). PAD at first on
 // Android and iOS, where a keyboard is rare.
 #if defined(__ANDROID__) || defined(JVPPBPORT_IOS)
-static int sPadTab[2] = {TRUE, TRUE};
+#define USUAL_TAB TRUE
 #else
-static int sPadTab[2];
+#define USUAL_TAB FALSE
 #endif
+static int sPadTab[2] = {USUAL_TAB, USUAL_TAB};
 static u16 sScripted;                    // GBA buttons held by the test script
 static u16 sBackButton;                  // what BACK presses, chosen when it goes down
 static int sLastBack;
@@ -631,6 +632,12 @@ static void ActionKeyText(int menu, int action, const SDL_Scancode keys[2], char
     KeysText(keys + (sPadTab[menu] ? PAD_SLOT : 0), out, size);
 }
 
+// Options was opened: both boxes show the usual tab again.
+void PortOptionsOpened(void)
+{
+    sPadTab[0] = sPadTab[1] = USUAL_TAB;
+}
+
 // The PAD tab is shown in the MENU box (menu) or the PINBALL box.
 int PortPadTab(int menu)
 {
@@ -883,6 +890,8 @@ void PortInputInit(void)
 
 void PortInputEvent(const SDL_Event *event)
 {
+    if (PortRetroLoginEvent(event))
+        return;
     PortPadEvent(event);
     switch (event->type)
     {

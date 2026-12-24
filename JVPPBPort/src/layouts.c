@@ -1081,7 +1081,13 @@ static const struct PortLayout sBonusFullLayout = {
 
 static int sBonusFull = -1;
 
+// What's chosen in Options. Achievements keep it on ORIGINAL (retro.c).
 int PortBonusFull(void)
+{
+    return PortBonusFullChoice() && !PortRetroOn();
+}
+
+int PortBonusFullChoice(void)
 {
     if (!gPortStaticView)
         return FALSE;
@@ -1178,6 +1184,21 @@ static const uint32_t *BonusTable(void)
     return &gPortTablePictures[field * PORT_TABLE_WIDTH * PORT_TABLE_HEIGHT];
 }
 
+// The canvas lines a bonus stage takes, frame and score row included (view.c).
+void PortBonusSceneLines(int *top, int *bottom)
+{
+    if (PortBonusFull())
+    {
+        *top = BONUS_FULL_BOTTOM - BonusFullLines() - 2;
+        *bottom = BONUS_FULL_BOTTOM + 3 + BONUS_HUD_H;
+    }
+    else
+    {
+        *top = BONUS_Y - 2;
+        *bottom = BONUS_Y + PORT_SCREEN_HEIGHT + 2;
+    }
+}
+
 static void MakeBonusImage(void)
 {
     const uint32_t *table = BonusTable();
@@ -1220,6 +1241,8 @@ const struct PortLayout *PortScreenLayout(void)
     static const struct PortLayout *previous;
     const struct PortLayout *layout = NULL;
 
+    if (!PortTallMenus() && gMain.mainState != STATE_GAME_MAIN && gMain.mainState != STATE_GAME_IDLE)
+        return previous = NULL;  // the GBA's own menus
     switch (gMain.mainState)
     {
     case STATE_TITLE:

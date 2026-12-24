@@ -834,6 +834,7 @@ void PortTestHooks(u32 frame)
     TestCharge();
     TestDrain(frame);
     DumpGame(frame);
+    PortRetroMemTest(frame);
     TestEvolution(frame);
     TestBoardState(frame);
     TestSounds(frame);

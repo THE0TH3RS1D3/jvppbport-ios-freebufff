@@ -23,6 +23,9 @@ controller support; see SDL's
 [Linux build notes](https://wiki.libsdl.org/SDL3/README-linux#build-dependencies)
 for the full list.
 
+RetroAchievements on Linux uses the system's libcurl (`libcurl.so.4`), opened
+when it's needed; the program runs without it.
+
 `zenity` is only for the ROM file picker; without it, drop the ROM on the
 window instead. If a file named `baserom.gba` is in the folder you start the
 program from, it's used without asking.
@@ -116,7 +119,10 @@ Use Xcode 14 or newer (the command-line tools must be installed: run
 
 The build has no ROM or GBA toolchain dependency: it uses the pre-made data
 tables in `JVPPBPort/gen/`, translated to Mach-O assembly by
-`JVPPBPort/tools/machosyms.py` at build time. The app asks for your ROM the
+`JVPPBPort/tools/machosyms.py` at build time. The RetroAchievements library
+(`JVPPBPort/rcheevos`) and the GBA RAM map (`JVPPBPort/gen/ram_map.c`) are
+compiled too; RetroAchievements' HTTPS requests use `NSURLSession`, so no
+extra library is needed. The app asks for your ROM the
 first time it starts, as on the other systems. Its data folder is the app's
 **Documents** folder, visible in the Files app under **On My iPhone** (or
 **On My iPad**) → **JVPPBPort**.

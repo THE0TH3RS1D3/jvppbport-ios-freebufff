@@ -14,6 +14,62 @@
   is not needed. See `docs/BUILDING.md`.
 * On iOS, the game is saved and paused when the app goes to the background,
   and comes back paused.
+* The iOS port is updated to 0.6.0: RetroAchievements, the sharp bilinear
+  filter and the new Options pages are included.
+
+## 0.6.0
+
+* **Sharp bilinear filter** ([#9](../../issues/9)). Choose Options → SCREEN →
+  FILTER → SHARP to reduce pixel shimmer at FILL without adding an LCD grid.
+* **Adjustable table width in SPLIT** ([#8](../../issues/8)). On some
+  devices, including the AYN Thor, the upper half of the table looked wider
+  than the lower half. **AUTO** now tries to match both halves using a
+  device preset or an estimate based on your screens.
+
+  If the widths still look uneven, go to **Options → SCREEN → PRESET**.
+  You can choose the AYN Thor, Retroid Pocket Duo or Duo Lite, Anbernic
+  RG DDS or RG DS, or AYANEO Pocket DS. Choose **MANUAL** to fine-tune
+  either half and the hinge gap.
+
+  I only have a Duo Lite to test on, so please report any issues and let
+  me know which device you’re using!
+* **Android audio** keeps low latency on by default. If sound cuts out after
+  launch, as reported on certain devices, try turning LOW LATENCY off in
+  Options → SOUND. You can switch back without restarting the game.
+
+## 0.5.0
+
+The Performance, RetroAchievements and Android Handheld Update.
+
+### Faster
+* **Performance update**: drawing the table is 6 to 8 times faster (measured
+  on a PC and on an Android build), for smoother play on slower phones and
+  handhelds, most of all with two screens. The picture is the same.
+
+### New
+* **RetroAchievements** (Options -> TROPHIES), in casual mode. Off until you
+  log in. While achievements are on, bonus stages are shown as on the GBA and
+  the FAST ball speed isn't offered; your own choices come back when you turn
+  them off. If the connection drops while you play, what you earn is saved and
+  sent the next time you're connected.
+* **Camera view** (Options -> SCREEN -> VIEW): the table fills the width of
+  the screen and the picture follows the ball. For square and wide screens;
+  it's the default on Android devices with such a screen.
+* **Two screens** (Android, experimental; Options -> SCREEN -> DUAL SCREEN):
+  SPLIT runs the table across both screens, SCORE shows the score and big
+  flipper buttons on the other one. SWAP changes the screens over, HINGE GAP
+  lines the two halves up, FILTER ON picks whether the LCD / GBA filter is on
+  both screens or only the main one. With a filter on both, the second screen
+  may run below full speed on slower devices.
+* **Rotation** (Android, Options -> SCREEN): the game can now be played in
+  landscape.
+
+### Changed
+* Options has pages: SOUND, CONTROLS, SCREEN, TROPHIES and EXTRAS. Switch
+  with L / R, or tap or click a tab. In CONTROLS,
+  the cursor also stops on the KEYS / PAD tabs: Left / Right switches them.
+* The Android app now has the internet permission. It's only used for
+  RetroAchievements, after you log in.
 
 ## 0.4.0
 
@@ -24,8 +80,7 @@
   The old BGM / SE rows are the game's own sound test (pick a song and play
   it), as on the GBA: they never set the volume.
 * **Steam Controller (2026)**: the program now uses SDL3, which knows the new
-  Steam Controller, on Windows without Steam running. Untested: I don't
-  have one, so please let me know if it works.
+  Steam Controller, on Windows without Steam running.
 
 ### Changed
 * Built on **SDL3** (was SDL2) on Windows and Android. Nothing should look,

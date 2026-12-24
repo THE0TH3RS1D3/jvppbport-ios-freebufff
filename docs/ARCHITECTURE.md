@@ -119,7 +119,9 @@ iOS uses the same C code, built as a static library (`JVPPBPort/ios/build-core.s
 and linked with SDL3's UIKit backend, which is built as `SDL3.framework` from
 SDL's source (`JVPPBPort/ios/build-sdl.sh`). `JVPPBPort/ios/JVPPBPort-Bridging.m`
 adds the UIKit pieces: the document picker that hands the chosen ROM to the
-setup screen as a drop event, and the Taptic Engine rumble. The generated
+setup screen as a drop event, the Taptic Engine rumble, and the RetroAchievements
+HTTPS requests (`portIosHttpRequest`, through `NSURLSession`, without redirects).
+The generated
 GNU-style data assembly in `JVPPBPort/gen/` is translated to Mach-O assembly
 by `JVPPBPort/tools/machosyms.py` (leading underscores for C symbols, Darwin
 section directives).
@@ -145,3 +147,16 @@ The port was checked against the mGBA emulator by dumping the game's state
 every frame of the attract-mode demos on both and comparing: identical, ball
 physics included. `JVPPBPORT_GBAVIEW=1` gives the original scrolling
 240x160 view for such comparisons.
+
+## Views, second screen, RetroAchievements
+
+`view.c` picks the part of the canvas each screen shows (the whole table, or a
+window that follows the ball), and `second.c` draws the score panel for
+Android devices with two screens.
+
+`retro.c` runs RetroAchievements' rcheevos library in casual mode, on every
+system including iOS. `retromem.c` copies the game's variables to their GBA
+addresses once per frame, which is the memory the achievements read.
+`retrologin.c` is the log-in window and `http.c` sends the requests (HTTPS
+only, on a thread of its own): WinHTTP on Windows, Java on Android, libcurl
+on Linux, and Foundation's `NSURLSession` on iOS.

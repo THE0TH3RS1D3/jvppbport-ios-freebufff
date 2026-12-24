@@ -21,6 +21,7 @@
 #define PORT_SRAM_SIZE 0x8000
 
 static u8 sSram[PORT_SRAM_SIZE];
+
 static bool8 sSramLoaded;
 static char sSavePath[1100];
 
@@ -110,4 +111,16 @@ u32 WriteAndVerifySramFast(const u8 *src, u8 *dest, u32 size)
         return 1;
     }
     return 0;
+}
+
+// The save memory as achievements see it (retromem.c): 32 KB, seen twice in
+// the GBA's 64 KB of save addresses.
+void PortSramPeek(uint32_t offset, uint8_t *out, uint32_t size)
+{
+    while (size--)
+    {
+        const u8 *sram = SramAddr((const void *)(uintptr_t)(SRAM + (offset++ & (PORT_SRAM_SIZE - 1))), 1);
+
+        *out++ = sram ? *sram : 0;
+    }
 }

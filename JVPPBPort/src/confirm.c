@@ -31,7 +31,7 @@
 enum { CLOSED, ASK_KEEP, ASK_SAVE };
 
 static int sMode, sFramesLeft, sSelected, sLock, sLeaveOnKeep, sLeave;
-static int sFullscreen, sTate, sFilter, sScale, sBonus;
+static int sFullscreen, sTate, sFilter, sScale, sBonus, sRotation;
 
 int PortConfirmOpen(void)
 {
@@ -65,7 +65,8 @@ void PortConfirmBegin(int leaveOnKeep)
     sTate = PortTate();
     sFilter = PortLcdFilter();
     sScale = PortScaleMode();
-    sBonus = PortBonusFull();
+    sBonus = PortBonusFullChoice();
+    sRotation = PortRotation();
     PortWindowRemember();
     PortSettingsHold(TRUE);
     sMode = ASK_KEEP;
@@ -92,8 +93,10 @@ static void FinishKeep(int keep)
         PortSetTate(sTate);
         PortSetLcdFilter(sFilter);
         PortSetScaleMode(sScale);
-        if (sBonus != PortBonusFull())
+        if (sBonus != PortBonusFullChoice())
             PortSetBonusFull(sBonus);
+        if (sRotation != PortRotation())
+            PortSetRotation(sRotation);
         PortWindowRestore();
     }
     PortSettingsHold(FALSE);
@@ -180,7 +183,7 @@ void PortConfirmFrame(void)
 
 static int Unit(void)  // canvas pixels per window unit
 {
-    int a = PortCanvasWidth() / 128, b = PortCanvasHeight() / 224, u = a < b ? a : b;
+    int a = PortCanvasWidth() / 128, b = PortCanvasHeight() / (PortTallMenus() ? 224 : 110), u = a < b ? a : b;
 
     return u < 1 ? 1 : u;
 }

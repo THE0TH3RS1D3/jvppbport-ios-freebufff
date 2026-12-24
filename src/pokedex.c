@@ -22,13 +22,13 @@
 // moves over all rows. With JVPPBPORT_GBAVIEW=1 it's 5 rows, as on the GBA.
 #include <string.h>
 #include "jvppbport.h"
-#define LIST_ROWS (gPortStaticView ? PortDexListRows() : ENTRIES_SHOWN_COUNT)
+#define LIST_ROWS (PortTallMenus() ? PortDexListRows() : ENTRIES_SHOWN_COUNT)
 static void PortCaptureSecondPage(int backdrop);
 static void PortDexPlaceSprites(struct SpriteGroup *cursor, struct SpriteGroup *knob);
 static void PortCaptureDrawer(void);
 static void PortCaptureDrawerText(void);
 // The description drawer shows all its text at once (no page turning).
-#define ALL_TEXT_SHOWN gPortStaticView
+#define ALL_TEXT_SHOWN PortTallMenus()
 #else
 #define LIST_ROWS ENTRIES_SHOWN_COUNT
 #define ALL_TEXT_SHOWN FALSE
@@ -2592,7 +2592,7 @@ static void PortCaptureSecondPage(int backdrop)
     s16 position = gPokedexListPosition;
     int page, x, y;
 
-    if (!gPortStaticView)
+    if (!PortTallMenus())
         return;
     if (backdrop)
     {
@@ -2668,7 +2668,7 @@ static void PortCaptureDrawer(void)
     int pages = gPokedexSelectedMon < BONUS_SPECIES_START ? DEX_TEXT_PAGES : 1;
     int x, y, i;
 
-    if (!gPortStaticView)
+    if (!PortTallMenus())
         return;
     PortCaptureBgLayers(80, PORT_DEX_PAGE_H, 240, page, 1 << 1);
     for (y = 0; y < PORT_DEX_PAGE_H; y++)
@@ -2710,7 +2710,7 @@ static void PortCaptureDrawerText(void)
 {
     int i, pages = (gPortDexDrawerH - PORT_DEX_DRAWER_END) / PORT_DEX_TEXT_H;
 
-    if (!gPortStaticView)
+    if (!PortTallMenus())
         return;
     for (i = 0; i < pages; i++)
     {
@@ -2728,7 +2728,7 @@ static void PortDexPlaceSprites(struct SpriteGroup *cursor, struct SpriteGroup *
 {
     struct OamDataSimple *oam;
 
-    if (!gPortStaticView)
+    if (!PortTallMenus())
         return;
     if (PortDexCursorParked())
     {
@@ -2790,6 +2790,57 @@ const uint32_t *PortDexPortrait(int entry)
     }
     made[entry] = state + 1;
     return pics[entry];
+}
+
+// RetroAchievements' pop-ups (JVPPBPort/src/retro.c): the picture, in
+// colour, of the first Pokémon whose name is in the text, or NULL.
+const uint32_t *PortMonPictureFor(const char *text)
+{
+    static uint32_t picture[PORT_DEX_PORTRAIT_W * PORT_DEX_PORTRAIT_H];
+    int species, found = -1, x, y, i;
+    const char *first = NULL;
+
+    for (species = 0; species < NUM_SPECIES; species++)
+    {
+        char name[11];
+        const char *p;
+        int n = sizeof(gSpeciesInfo[0].name);
+
+        memcpy(name, gSpeciesInfo[species].name, n);
+        while (n > 0 && (name[n - 1] == ' ' || name[n - 1] == 0))
+            n--;
+        name[n] = 0;
+        for (p = text; n > 0 && *p; p++)
+        {
+            for (i = 0; i < n && (p[i] >= 'a' && p[i] <= 'z' ? p[i] - 32 : p[i]) == name[i]; i++)
+                ;
+            // Whole words only (not MEW in MEWTWO).
+            if (i == n && !((p[n] | 32) >= 'a' && (p[n] | 32) <= 'z') && (p == text || !((p[-1] | 32) >= 'a' && (p[-1] | 32) <= 'z')))
+            {
+                if (!first || p < first)
+                {
+                    first = p;
+                    found = species;
+                }
+                break;
+            }
+        }
+    }
+    if (found < 0)
+        return NULL;
+    for (y = 0; y < PORT_DEX_PORTRAIT_H; y++)
+        for (x = 0; x < PORT_DEX_PORTRAIT_W; x++)
+        {
+            // (The tiles' order: see PortDexPortrait.)
+            const u8 *tile = gMonPortraitGroupGfx[found / 15] + (found % 15) * 0x300
+                             + ((y / 16 * 3 + x / 16) * 4 + (y / 8 % 2) * 2 + x / 8 % 2) * 32;
+            int c = tile[y % 8 * 4 + x % 8 / 2] >> (x % 2 * 4) & 15;
+            u16 rgb = gMonPortraitGroupPals[found / 15][found % 15][c];
+            u32 r = rgb & 31, g = rgb >> 5 & 31, b = rgb >> 10 & 31;
+
+            picture[y * PORT_DEX_PORTRAIT_W + x] = c == 0 ? 0 : 0xFF000000 | (r << 3 | r >> 2) << 16 | (g << 3 | g >> 2) << 8 | (b << 3 | b >> 2);
+        }
+    return picture;
 }
 #endif
 

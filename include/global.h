@@ -1043,6 +1043,11 @@ int PortKeyCaptureUpdate(void);
 #define PORT_OPTIONS_HAND_Y 176
 int PortPinballKeyRows(void);
 int PortOptionsRows(void);
+int PortOptionsPage(void);
+void PortOptionsSetPage(int page);
+int PortRetroOn(void);                 // retro.c: achievements are on
+int PortRetroLoginOpen(void);          // retro.c: the RetroAchievements login window
+int PortRetroLoginInput(int newKeys);  // returns the sound to play: 0 none, 1 move, 2 select, 3 cancel
 int PortOptionsRowChange(int row, int dir);
 int PortKeyCapturing(void);
 // JVPPBPort Android: rumble on the phone's motor (android.c), and
